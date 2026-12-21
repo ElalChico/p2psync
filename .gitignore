@@ -1,0 +1,20 @@
+# Ejecutables compilados (se publican en Releases)
+*.exe
+*.pdb
+
+# Configuracion local (puede contener IP y clave)
+server-config.txt
+cli-config.txt
+
+# Registros
+*.log
+cli.log
+compilar.log
+parchar.log
+
+# Estado de sincronizacion
+.p2pstate
+*.part
+*.part-*
+*.server-old-*
+.server-*
