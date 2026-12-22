@@ -155,6 +155,42 @@ namespace P2P
             return list;
         }
 
+        // Recorre una carpeta y entrega cada archivo a medida que lo procesa
+        // (manifiesto en streaming: no corta la conexion en carpetas enormes)
+        public static void WalkStream(string root, Action<FileEntry> onEntry)
+        {
+            Skipped.Clear();
+            if (!Directory.Exists(root)) return;
+            WalkStreamRec(root, root, onEntry);
+        }
+
+        static void WalkStreamRec(string root, string dir, Action<FileEntry> cb)
+        {
+            string[] files = null;
+            try { files = Directory.GetFiles(dir); }
+            catch { Skipped.Add(dir); }
+            if (files != null)
+            {
+                foreach (string f in files)
+                {
+                    string rel = f.Substring(root.Length).TrimStart('\\', '/');
+                    if (IsInternal(rel)) continue;
+                    try
+                    {
+                        FileInfo fi = new FileInfo(f);
+                        FileEntry e = new FileEntry();
+                        e.Rel = rel;
+                        e.Size = fi.Length;
+                        e.Hash = Sha256File(f);
+                        cb(e);
+                    }
+                    catch { Skipped.Add(f); }
+                }
+            }
+            string[] dirs = null;
+            try { dirs = Directory.GetDirectories(dir); } catch { }
+            if (dirs != null) foreach (string d in dirs) WalkStreamRec(root, d, cb);
+        }
         static void Walk(string root, string dir, List<FileEntry> list)
         {
             string[] files = null;
@@ -264,8 +300,8 @@ namespace P2P
             Tcp = tcp;
             Tcp.NoDelay = true;
             Stream = tcp.GetStream();
-            Stream.ReadTimeout = 60000;
-            Stream.WriteTimeout = 60000;
+            Stream.ReadTimeout = 3600000; // operaciones largas: sin timeout corto
+            Stream.WriteTimeout = 3600000;
         }
 
         public bool TryConnect(string ip, int port, int timeoutMs)
@@ -493,6 +529,58 @@ namespace P2P
     // --------------------------------------------------------------------------
     // Redirige la salida de consola a un cuadro de texto de la ventana
     // --------------------------------------------------------------------------
+    // Log con COLORES en la ventana: errores en rojo, exitos en verde,
+    // avisos en amarillo. Siempre se desplaza a la ultima linea.
+    public class RichLogWriter : TextWriter
+    {
+        private RichTextBox box;
+        private StringBuilder pend = new StringBuilder();
+
+        public RichLogWriter(RichTextBox b) { box = b; }
+        public override Encoding Encoding { get { return Encoding.UTF8; } }
+        public override void Write(char c) { Write(c.ToString()); }
+
+        public override void Write(string s)
+        {
+            if (s == null) return;
+            pend.Append(s);
+            while (true)
+            {
+                string full = pend.ToString();
+                int idx = full.IndexOf('\n');
+                if (idx < 0) break;
+                string line = full.Substring(0, idx).TrimEnd('\r');
+                pend.Remove(0, idx + 1);
+                Color color = Color.FromArgb(200, 210, 220);
+                string low = line.ToLowerInvariant();
+                if (low.Contains("error") || low.Contains("fall") || low.Contains("rechaz") || low.Contains("denegad"))
+                    color = Color.FromArgb(255, 110, 110);
+                else if (low.Contains("[ok]") || low.Contains("exitosa") || low.Contains("completado") || low.Contains("sincronizado") || low.Contains("montado"))
+                    color = Color.FromArgb(120, 220, 140);
+                else if (low.Contains("aviso") || low.Contains("advertencia") || low.Contains("pendiente"))
+                    color = Color.FromArgb(255, 200, 90);
+                AppendLine(line, color);
+            }
+        }
+
+        private void AppendLine(string line, Color color)
+        {
+            try
+            {
+                if (box == null || box.IsDisposed || !box.IsHandleCreated) return;
+                box.Invoke((MethodInvoker)delegate
+                {
+                    box.SelectionStart = box.TextLength;
+                    box.SelectionLength = 0;
+                    box.SelectionColor = color;
+                    box.AppendText(line + "\r\n");
+                    box.SelectionStart = box.TextLength;
+                    box.ScrollToCaret();
+                });
+            }
+            catch { }
+        }
+    }
     public class TextBoxWriter : TextWriter
     {
         private TextBox box;

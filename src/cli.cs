@@ -62,13 +62,14 @@ namespace P2P
     {
         Config Cfg;
         string CfgPath;
-        TextBox txtIp, txtCode, txtFolder, log;
+        TextBox txtIp, txtCode, txtFolder;
+        RichTextBox log;
         ComboBox comboProject;
         CheckBox chkDelete, chkMount;
-        Button btnBrowse, btnSave, btnSync, btnPending, btnWatch, btnDetect, btnMount, btnRepair;
+        Button btnBrowse, btnSave, btnSync, btnPending, btnWatch, btnDetect, btnMount, btnRepair, btnPause, btnDisconnect;
         ProgressBar progress;
         Label lblStatus;
-        bool busy, watching;
+        bool busy, watching, pausado;
         NotifyIcon tray;
         bool reallyExit;
         static string LastShare = "P2PShare";
@@ -91,9 +92,9 @@ namespace P2P
                 {
                     StreamWriter fileLog = new StreamWriter(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cli.log"), true);
                     fileLog.AutoFlush = true;
-                    Console.SetOut(new TeeWriter(new TextBoxWriter(log), fileLog));
+                    Console.SetOut(new TeeWriter(new RichLogWriter(log), fileLog));
                 }
-                catch { Console.SetOut(new TextBoxWriter(log)); }
+                catch { Console.SetOut(new RichLogWriter(log)); }
                 // Acceso directo en el escritorio (se crea solo si falta)
                 Sys.EnsureShortcut(Application.ExecutablePath, "P2PSync Cliente", "P2PSync - Sincronizar y montar el disco del servidor");
                 // Si el disco ya está montado, el botón pasa a "Abrir disco"
@@ -102,6 +103,8 @@ namespace P2P
                 // Detectar la raíz del servidor apenas se abre
                 if (!string.IsNullOrEmpty(Cfg.ServerIp) && !string.IsNullOrEmpty(Cfg.Code))
                     DetectProjects(false);
+                // Modo automático (reconexión) activado por defecto
+                if (Directory.Exists(txtFolder.Text)) StartWatch();
             };
         }
 
@@ -110,7 +113,7 @@ namespace P2P
         // ----------------------------------------------------------------------
         void BuildUi()
         {
-            Text = "P2PSync - Cliente";
+            Text = "P2PSync - Cliente  (UI 2.0)";
             Width = 760;
             Height = 600;
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -181,7 +184,7 @@ namespace P2P
             chkMount.ForeColor = Color.Silver;
             Controls.Add(chkMount);
 
-            btnMount = MakeButton("Montar disco", 385, 225, 150);
+            btnMount = MakeButton("Montar disco", 385, 225, 120);
             btnMount.Click += delegate
             {
                 // Si ya está montado: solo lo abre (no hace falta desmontar y remontar)
@@ -194,23 +197,39 @@ namespace P2P
             };
             Controls.Add(btnMount);
 
-            btnRepair = MakeButton("Reparar disco", 540, 225, 140);
+            btnRepair = MakeButton("Reparar disco", 512, 225, 95);
             btnRepair.Click += delegate { MountDrive(true, true); };
             Controls.Add(btnRepair);
 
-            btnSave = MakeButton("Guardar", 150, 195, 90);
+            btnDisconnect = MakeButton("Desconectar", 614, 225, 106);
+            btnDisconnect.Click += delegate
+            {
+                watching = false;
+                btnWatch.Text = "Modo automático";
+                if (!string.IsNullOrEmpty(Cfg.Drive) && Directory.Exists(Cfg.Drive + ":\\"))
+                {
+                    string output;
+                    Sys.Run("net.exe", "use " + Cfg.Drive + ": /delete /y", out output);
+                    SetStatus("Desconectado: disco liberado y sincronización detenida.");
+                    Console.WriteLine("   Desconectado: disco " + Cfg.Drive + ": liberado.");
+                }
+                else SetStatus("No hay disco montado; modo automático detenido.");
+            };
+            Controls.Add(btnDisconnect);
+
+            btnSave = MakeButton("Guardar", 150, 195, 75);
             btnSave.Click += delegate { SaveConfig(); EnsureLocalFolders(); SetStatus("Configuración guardada."); };
             Controls.Add(btnSave);
 
-            btnSync = MakeButton("Sincronizar ahora", 250, 195, 130);
+            btnSync = MakeButton("Sincronizar ahora", 230, 195, 120);
             btnSync.Click += delegate { RunSync(); };
             Controls.Add(btnSync);
 
-            btnPending = MakeButton("Ver pendientes", 390, 195, 120);
+            btnPending = MakeButton("Ver pendientes", 355, 195, 100);
             btnPending.Click += delegate { RunPending(); };
             Controls.Add(btnPending);
 
-            btnWatch = MakeButton("Modo automático", 520, 195, 200);
+            btnWatch = MakeButton("Modo automático", 460, 195, 135);
             btnWatch.Click += delegate
             {
                 if (!watching) StartWatch();
@@ -218,10 +237,28 @@ namespace P2P
             };
             Controls.Add(btnWatch);
 
+            btnPause = MakeButton("Pausar", 600, 195, 120);
+            btnPause.Click += delegate
+            {
+                if (!pausado)
+                {
+                    pausado = true;
+                    btnPause.Text = "Reanudar";
+                    SetStatus("PAUSADO: la sincronización está en pausa. Pulsa 'Reanudar' para continuar.");
+                }
+                else
+                {
+                    pausado = false;
+                    btnPause.Text = "Pausar";
+                    SetStatus("Reanudado. Puedes sincronizar de nuevo.");
+                }
+            };
+            Controls.Add(btnPause);
+
             lblStatus = new Label();
             lblStatus.Text = "Listo.";
             lblStatus.ForeColor = Color.FromArgb(120, 220, 140);
-            lblStatus.SetBounds(20, 258, 700, 20);
+            lblStatus.SetBounds(20, 256, 700, 24);
             Controls.Add(lblStatus);
 
             progress = new ProgressBar();
@@ -231,10 +268,9 @@ namespace P2P
             progress.Visible = false;
             Controls.Add(progress);
 
-            log = new TextBox();
-            log.Multiline = true;
+            log = new RichTextBox();
             log.ReadOnly = true;
-            log.ScrollBars = ScrollBars.Vertical;
+            log.ScrollBars = RichTextBoxScrollBars.Vertical;
             log.BackColor = Color.FromArgb(10, 12, 16);
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
@@ -330,6 +366,36 @@ namespace P2P
             catch { }
         }
 
+        // Estado visible: CONECTADO / SINCRONIZANDO xx% / RECONECTANDO / SIN CONEXION
+        void Estado(string texto, Color color)
+        {
+            try
+            {
+                Invoke((MethodInvoker)delegate
+                {
+                    lblStatus.Text = texto;
+                    lblStatus.ForeColor = color;
+                });
+            }
+            catch { }
+        }
+
+        // Progreso REAL en porcentaje durante la sincronización
+        void UpdateProgress(int pct, string txt)
+        {
+            try
+            {
+                Invoke((MethodInvoker)delegate
+                {
+                    progress.Style = ProgressBarStyle.Continuous;
+                    progress.Maximum = 100;
+                    progress.Value = Math.Max(0, Math.Min(100, pct));
+                    lblStatus.Text = "SINCRONIZANDO " + pct + "%  -  " + txt;
+                    lblStatus.ForeColor = Color.FromArgb(120, 200, 255);
+                });
+            }
+            catch { }
+        }
         void SetBusy(bool b)
         {
             busy = b;
@@ -460,6 +526,7 @@ namespace P2P
         // ----------------------------------------------------------------------
         void RunSync()
         {
+            if (pausado) { SetStatus("En pausa: pulsa Reanudar para sincronizar."); return; }
             if (busy) return;
             SaveConfig();
             string baseFolder = txtFolder.Text.Trim();
@@ -497,15 +564,16 @@ namespace P2P
                 if (MessageBox.Show("Se propagarán los borrados locales al servidor.\n¿Continuar?", "Confirmar", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             }
             SetBusy(true);
+            try { progress.Style = ProgressBarStyle.Continuous; progress.Value = 0; } catch { }
             SetStatus("Sincronizando '" + (sub == "" ? "(raíz)" : sub) + "' ...");
             Thread t = new Thread(delegate()
             {
                 try
                 {
-                    int r = Sync(local, sub, false, del);
+                    int r = Sync(local, sub, false, del, UpdateProgress);
                     if (r == 2)
                     {
-                        SetStatus("Sin conexión. Los cambios quedan pendientes para cuando el servidor vuelva.");
+                        Estado("SIN CONEXIÓN - los cambios quedan pendientes para cuando el servidor vuelva", Color.FromArgb(255, 110, 110));
                         Msg("Sin conexión con el servidor.\n\nPuedes seguir editando en local: todo lo pendiente se subirá al reconectar.", MessageBoxIcon.Warning);
                     }
                     else
@@ -558,6 +626,7 @@ namespace P2P
 
         void StartWatch()
         {
+            if (pausado) { SetStatus("En pausa: pulsa Reanudar primero."); return; }
             if (busy) return;
             string baseFolder = txtFolder.Text.Trim();
             string project = comboProject.Text.Trim();
@@ -573,9 +642,9 @@ namespace P2P
                 {
                     try
                     {
-                        int r = Sync(local, sub, false, false);
-                        if (r == 2) SetStatus("Sin servidor. Puedes editar: se subirá al reconectar.");
-                        else SetStatus("Sincronizado ✔ (modo automático)");
+                        int r = Sync(local, sub, false, false, UpdateProgress);
+                        if (r == 2) Estado("RECONECTANDO - sin servidor, reintentando cada 10 s...", Color.FromArgb(255, 200, 90));
+                        else Estado("CONECTADO - sincronizado ✔", Color.FromArgb(120, 220, 140));
                     }
                     catch (Exception ex) { SetStatus("Error: " + ex.Message); }
                     Thread.Sleep(10000);
@@ -880,7 +949,7 @@ namespace P2P
         // ----------------------------------------------------------------------
         // sync: push de pendientes + pull de cambios del servidor
         // ----------------------------------------------------------------------
-        int Sync(string local, string sub, bool interactive, bool deleteOnServer)
+        int Sync(string local, string sub, bool interactive, bool deleteOnServer, Action<int, string> onProgress = null)
         {
             if (!Directory.Exists(local))
             {
@@ -976,7 +1045,9 @@ namespace P2P
                 foreach (FileEntry e in toPull) pullBytes += e.Size;
 
                 Console.WriteLine();
-                Console.WriteLine("   A SUBIR (push) : " + toPush.Count + " archivos (" + Util.Human(pushBytes) + ")");
+                long totalBytes = pushBytes + pullBytes;
+                long hechoBytes = 0;
+                if (onProgress != null) onProgress(0, "Comparando archivos...");                Console.WriteLine("   A SUBIR (push) : " + toPush.Count + " archivos (" + Util.Human(pushBytes) + ")");
                 Console.WriteLine("   A TRAER (pull) : " + toPull.Count + " archivos (" + Util.Human(pullBytes) + ")");
                 if (conflictos.Count > 0)
                     Console.WriteLine("   CONFLICTOS     : " + conflictos.Count + " (se conserva local; versión del servidor queda como .server-old)");
@@ -1041,7 +1112,8 @@ namespace P2P
                         {
                             done++;
                             state.Hashes[e.Rel] = e.Hash;
-                            Console.WriteLine("   ^ " + e.Rel + " (" + Util.Human(e.Size) + ")");
+                            Console.WriteLine("   ^ " + e.Rel + " (" + Util.Human(e.Size) + ")");                            hechoBytes += e.Size;
+                            if (onProgress != null) onProgress(totalBytes > 0 ? (int)(hechoBytes * 100 / totalBytes) : 0, "Subiendo " + e.Rel);
                         }
                         else Console.WriteLine("   [AVISO] Falló: " + e.Rel + " -> " + ack);
                     }
@@ -1107,7 +1179,8 @@ namespace P2P
                             conn.WriteLine("OK|" + fe.Rel);
                             state.Hashes[fe.Rel] = fe.Hash;
                             got++;
-                            Console.WriteLine("   v " + fe.Rel + " (" + Util.Human(fe.Size) + ")");
+                            Console.WriteLine("   v " + fe.Rel + " (" + Util.Human(fe.Size) + ")");                            hechoBytes += fe.Size;
+                            if (onProgress != null) onProgress(totalBytes > 0 ? (int)(hechoBytes * 100 / totalBytes) : 0, "Trayendo " + fe.Rel);
                         }
                         else
                         {

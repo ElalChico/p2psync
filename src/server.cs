@@ -18,6 +18,7 @@ namespace P2P
 {
     public static class ServerMain
     {
+        static System.Threading.Mutex s_mutex;
         [STAThread]
         public static int Main(string[] args)
         {
@@ -49,6 +50,15 @@ namespace P2P
                 Sys.SelfElevate();
                 return 0;
             }
+
+            // Una sola instancia del servidor a la vez
+            bool nueva;
+            s_mutex = new System.Threading.Mutex(true, "P2PSyncServerUnico", out nueva);
+            if (!nueva)
+            {
+                MessageBox.Show("El servidor P2PSync ya esta en ejecucion (bandeja del sistema).", "P2PSync", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new ServerForm(args));
@@ -62,9 +72,11 @@ namespace P2P
         string CfgPath;
         Label lblCode, lblStatus, lblFolder, lblIp;
         ProgressBar progress;
-        TextBox log;
+        RichTextBox log;
         CheckBox chkAutoShare, chkAutoStart;
         Button btnFolder, btnNewCode, btnCopy, btnShareNow;
+        Button btnPausa;
+        static bool s_pausado;
         bool busy;
         NotifyIcon tray;
         bool reallyExit;
@@ -88,7 +100,7 @@ namespace P2P
 
             Shown += delegate
             {
-                Console.SetOut(new TextBoxWriter(log));
+                Console.SetOut(new RichLogWriter(log));
                 // Acceso directo en el escritorio (se crea solo si falta)
                 Sys.EnsureShortcut(Application.ExecutablePath, "P2PSync Servidor", "P2PSync - Servidor (compartir carpeta)");
                 UpdateIpLabel();
@@ -203,6 +215,25 @@ namespace P2P
             btnShareNow.Click += delegate { SetupAsync(); };
             Controls.Add(btnShareNow);
 
+            btnPausa = MakeButton("Pausar", 590, 200, 130);
+            btnPausa.Click += delegate
+            {
+                s_pausado = !s_pausado;
+                if (s_pausado)
+                {
+                    btnPausa.Text = "Reanudar";
+                    SetStatus("PAUSADO: no se atienden conexiones. Pulsa 'Reanudar' para continuar.");
+                    Console.WriteLine("   PAUSADO: las conexiones nuevas serán rechazadas.");
+                }
+                else
+                {
+                    btnPausa.Text = "Pausar";
+                    SetStatus("Reanudado: atendiendo conexiones.");
+                    Console.WriteLine("   Reanudado.");
+                }
+            };
+            Controls.Add(btnPausa);
+
             lblStatus = new Label();
             lblStatus.Text = "Iniciando...";
             lblStatus.SetBounds(20, 232, 700, 20);
@@ -216,10 +247,9 @@ namespace P2P
             progress.Visible = false;
             Controls.Add(progress);
 
-            log = new TextBox();
-            log.Multiline = true;
+            log = new RichTextBox();
             log.ReadOnly = true;
-            log.ScrollBars = ScrollBars.Vertical;
+            log.ScrollBars = RichTextBoxScrollBars.Vertical;
             log.BackColor = Color.FromArgb(10, 12, 16);
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
@@ -304,7 +334,17 @@ namespace P2P
             try
             {
                 if (lblStatus.IsHandleCreated)
-                    lblStatus.Invoke((MethodInvoker)delegate { lblStatus.Text = s; });
+                    lblStatus.Invoke((MethodInvoker)delegate
+                    {
+                        lblStatus.Text = s;
+                        Color col = Color.FromArgb(120, 220, 140);
+                        string low = s.ToLowerInvariant();
+                        if (low.Contains("pausa") || low.Contains("desactivado") || low.Contains("aviso"))
+                            col = Color.FromArgb(255, 200, 90);
+                        else if (low.Contains("error") || low.Contains("no existe") || low.Contains("sin compartir"))
+                            col = Color.FromArgb(255, 110, 110);
+                        lblStatus.ForeColor = col;
+                    });
             }
             catch { }
         }
@@ -315,33 +355,28 @@ namespace P2P
         void InitAsync()
         {
             ApplyAutoStart();
-            if (!string.IsNullOrEmpty(Cfg.Folder) && !Directory.Exists(Cfg.Folder))
+            if (string.IsNullOrEmpty(Cfg.Folder))
+            {
+                Console.WriteLine("[INFO] Aun no hay carpeta compartida. Pulsa 'Elegir carpeta...'.");
+                SetStatus("Sin compartir: elige la carpeta a compartir.");
+            }
+            else if (!Directory.Exists(Cfg.Folder))
             {
                 Console.WriteLine("[AVISO] La carpeta guardada ya no existe: " + Cfg.Folder);
-                Console.WriteLine("        Elige la nueva ubicación...");
+                Console.WriteLine("        Pulsa 'Elegir carpeta...' para indicar la nueva ubicacion.");
+                SetStatus("La carpeta configurada no existe. Elige otra.");
             }
-            if (string.IsNullOrEmpty(Cfg.Folder) || !Directory.Exists(Cfg.Folder))
-            {
-                FolderBrowserDialog dlg = new FolderBrowserDialog();
-                dlg.Description = string.IsNullOrEmpty(Cfg.Folder)
-                    ? "Elige la carpeta a compartir"
-                    : "La carpeta anterior ya no existe. Elige la NUEVA ubicación de la carpeta a compartir";
-                if (dlg.ShowDialog() == DialogResult.OK)
-                {
-                    Cfg.Folder = dlg.SelectedPath;
-                    Cfg.Save(CfgPath);
-                    UpdateFolderLabel();
-                }
-            }
-            if (chkAutoShare.Checked && !string.IsNullOrEmpty(Cfg.Folder))
+            else if (chkAutoShare.Checked)
             {
                 SetupAsync();
             }
             else
             {
-                SetStatus("Esperando conexión del cliente...");
+                SetStatus("Compartir automatico desactivado. Pulsa 'Compartir / Reparar'.");
             }
         }
+
+
 
         // ----------------------------------------------------------------------
         // Compartir (en segundo plano, con progreso animado)
@@ -516,6 +551,7 @@ namespace P2P
                     try
                     {
                         TcpClient tcp = listener.AcceptTcpClient();
+                        if (s_pausado) { tcp.Close(); continue; }
                         ThreadPool.QueueUserWorkItem(delegate(object o) { HandleClient((TcpClient)o); }, tcp);
                     }
                     catch { }
@@ -643,8 +679,7 @@ namespace P2P
         void DoManifest(Conn c, string relPath)
         {
             string dir = Util.SafeJoin(Cfg.Folder, relPath);
-            System.Collections.Generic.List<FileEntry> list = Util.BuildManifest(dir);
-            foreach (FileEntry e in list) c.WriteLine("M|" + e.ToLine());
+            Util.WalkStream(dir, delegate(FileEntry e) { c.WriteLine("M|" + e.ToLine()); });
             c.WriteLine("END");
         }
 
