@@ -71,6 +71,7 @@ namespace P2P
         Config Cfg;
         string CfgPath;
         Label lblCode, lblStatus, lblFolder, lblIp;
+        Label lblLuzActivo, lblLuzCliente, lblLuzSync, lblLuzPend;
         ProgressBar progress;
         RichTextBox log;
         CheckBox chkAutoShare, chkAutoStart;
@@ -223,12 +224,14 @@ namespace P2P
                 {
                     btnPausa.Text = "Reanudar";
                     SetStatus("PAUSADO: no se atienden conexiones. Pulsa 'Reanudar' para continuar.");
+                    SetLuz("activo", Color.FromArgb(255, 200, 90));
                     Console.WriteLine("   PAUSADO: las conexiones nuevas serán rechazadas.");
                 }
                 else
                 {
                     btnPausa.Text = "Pausar";
                     SetStatus("Reanudado: atendiendo conexiones.");
+                    SetLuz("activo", Color.FromArgb(120, 220, 140));
                     Console.WriteLine("   Reanudado.");
                 }
             };
@@ -236,12 +239,20 @@ namespace P2P
 
             lblStatus = new Label();
             lblStatus.Text = "Iniciando...";
-            lblStatus.SetBounds(20, 232, 700, 20);
+            lblLuzActivo = MakeLuz("Activo", 20);
+            Controls.Add(lblLuzActivo);
+            lblLuzCliente = MakeLuz("Cliente conectado", 140);
+            lblLuzSync = MakeLuz("Sincronizando", 280);
+            Controls.Add(lblLuzSync);
+            lblLuzPend = MakeLuz("CLI pendientes", 420);
+            Controls.Add(lblLuzPend);
+            Controls.Add(lblLuzCliente);
+            lblStatus.SetBounds(20, 252, 700, 20);
             lblStatus.ForeColor = Color.FromArgb(120, 220, 140);
             Controls.Add(lblStatus);
 
             progress = new ProgressBar();
-            progress.SetBounds(20, 256, 700, 16);
+            progress.SetBounds(20, 274, 700, 16);
             progress.Style = ProgressBarStyle.Marquee;
             progress.MarqueeAnimationSpeed = 25;
             progress.Visible = false;
@@ -253,7 +264,7 @@ namespace P2P
             log.BackColor = Color.FromArgb(10, 12, 16);
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
-            log.SetBounds(20, 285, 700, 225);
+            log.SetBounds(20, 296, 700, 214);
             Controls.Add(log);
 
             SetupTray();
@@ -324,6 +335,28 @@ namespace P2P
             catch { }
         }
 
+        Label MakeLuz(string nombre, int x)
+        {
+            Label l = new Label();
+            l.Text = "● " + nombre;
+            l.SetBounds(x, 232, 130, 20);
+            l.ForeColor = Color.FromArgb(90, 90, 90);
+            l.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            return l;
+        }
+
+        void SetLuz(string cual, Color color)
+        {
+            try
+            {
+                Invoke((MethodInvoker)delegate
+                {
+                    Label l = cual == "activo" ? lblLuzActivo : cual == "cliente" ? lblLuzCliente : cual == "sync" ? lblLuzSync : lblLuzPend;
+                    if (l != null) l.ForeColor = color;
+                });
+            }
+            catch { }
+        }
         void UpdateFolderLabel()
         {
             lblFolder.Text = "Carpeta compartida: " + (string.IsNullOrEmpty(Cfg.Folder) ? "(sin elegir)" : Cfg.Folder);
@@ -408,6 +441,7 @@ namespace P2P
                             btnShareNow.Enabled = true;
                             UpdateIpLabel();
                             SetStatus("Listo. Esperando conexión del cliente...");
+                            SetLuz("activo", Color.FromArgb(120, 220, 140));
                         });
                     }
                     catch { }
@@ -616,6 +650,7 @@ namespace P2P
                     }
                     c.WriteLine("OK|share=" + Cfg.ShareName + "|host=" + Environment.MachineName);
                     Log("  Autenticado. Clave correcta.");
+                    SetLuz("cliente", Color.FromArgb(120, 220, 140));
 
                     while (true)
                     {
@@ -643,15 +678,36 @@ namespace P2P
                         }
                         else if (cmd.StartsWith("MANIFEST "))
                         {
+                            SetLuz("sync", Color.FromArgb(120, 220, 140));
                             DoManifest(c, cmd.Substring(9));
+                            SetLuz("sync", Color.FromArgb(90, 90, 90));
                         }
                         else if (cmd.StartsWith("PUSH "))
                         {
+                            SetLuz("sync", Color.FromArgb(120, 220, 140));
                             DoPush(c, cmd.Substring(5));
+                            SetLuz("sync", Color.FromArgb(90, 90, 90));
                         }
                         else if (cmd.StartsWith("PULL "))
                         {
+                            SetLuz("sync", Color.FromArgb(120, 220, 140));
                             DoPull(c, cmd.Substring(5));
+                            SetLuz("sync", Color.FromArgb(90, 90, 90));
+                        }
+                        else if (cmd.StartsWith("PENDING "))
+                        {
+                            int nPend = 0;
+                            int.TryParse(cmd.Substring(8), out nPend);
+                            if (nPend > 0)
+                            {
+                                Log("  CLI tiene cambios pendientes: " + nPend);
+                                SetLuz("pend", Color.FromArgb(255, 200, 90));
+                            }
+                            else
+                            {
+                                Log("  CLI sin cambios pendientes.");
+                                SetLuz("pend", Color.FromArgb(90, 90, 90));
+                            }
                         }
                         else if (cmd.StartsWith("DEL "))
                         {
@@ -674,6 +730,7 @@ namespace P2P
                 Log("  Error con " + remote + ": " + ex.Message);
             }
             Log("Desconectado: " + remote);
+            SetLuz("cliente", Color.FromArgb(90, 90, 90));
         }
 
         void DoManifest(Conn c, string relPath)
