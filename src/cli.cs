@@ -70,7 +70,7 @@ namespace P2P
         ProgressBar progress;
         Label lblStatus;
         Label lblLuzConn, lblLuzSync, lblLuzPend;
-        bool busy, watching, pausado;
+        bool busy, watching, pausado, wantWatch;
         NotifyIcon tray;
         bool reallyExit;
         static string LastShare = "P2PShare";
@@ -101,11 +101,14 @@ namespace P2P
                 // Si el disco ya está montado, el botón pasa a "Abrir disco"
                 if (!string.IsNullOrEmpty(Cfg.Drive) && Directory.Exists(Cfg.Drive + ":\\"))
                     btnMount.Text = "Abrir disco";
+                // Modo automático activado por defecto: se pide aqui y arranca
+                // cuando DetectProjects libera el "busy" (SetBusy). Antes
+                // StartWatch abortaba en silencio por esa condicion de carrera.
+                wantWatch = Directory.Exists(txtFolder.Text);
                 // Detectar la raíz del servidor apenas se abre
                 if (!string.IsNullOrEmpty(Cfg.ServerIp) && !string.IsNullOrEmpty(Cfg.Code))
                     DetectProjects(false);
-                // Modo automático (reconexión) activado por defecto
-                if (Directory.Exists(txtFolder.Text)) StartWatch();
+                else if (wantWatch) StartWatch();
             };
         }
 
@@ -195,7 +198,7 @@ namespace P2P
             btnWatch.Click += delegate
             {
                 if (!watching) StartWatch();
-                else { watching = false; btnWatch.Text = "Modo automático"; SetStatus("Modo automático detenido."); }
+                else { watching = false; wantWatch = false; btnWatch.Text = "Modo automático"; SetStatus("Modo automático detenido."); }
             };
             Controls.Add(btnWatch);
 
@@ -221,6 +224,7 @@ namespace P2P
             btnDisconnect.Click += delegate
             {
                 watching = false;
+                wantWatch = false;
                 btnWatch.Text = "Modo automático";
                 if (!string.IsNullOrEmpty(Cfg.Drive) && Directory.Exists(Cfg.Drive + ":\\"))
                 {
@@ -424,6 +428,7 @@ namespace P2P
                     btnSync.Enabled = !b;
 
                     btnDetect.Enabled = !b;
+                    if (!b && wantWatch && !watching) StartWatch();
                 });
             }
             catch { }
@@ -521,6 +526,7 @@ namespace P2P
                                 else if (Cfg.RemoteSub != "" && comboProject.Items.Contains(Cfg.RemoteSub)) comboProject.Text = Cfg.RemoteSub;
                                 else comboProject.SelectedIndex = 0;
                                 lblStatus.Text = "Servidor detectado ✔  Raíz: " + root + "  (" + dirs.Count + " proyectos)";
+                                SetLuz("conn", Color.FromArgb(120, 220, 140));
                             });
                         }
                         catch { }
@@ -529,6 +535,7 @@ namespace P2P
                 }
                 catch (Exception ex)
                 {
+                    SetLuz("conn", Color.FromArgb(255, 110, 110));
                     SetStatus("Sin conexión con el servidor (" + ex.Message + ")");
                     if (showDialog) Msg("No se pudo conectar con el servidor.\n\n" + ex.Message + "\n\nPuedes seguir trabajando en local.", MessageBoxIcon.Warning);
                 }
@@ -644,7 +651,7 @@ namespace P2P
         void StartWatch()
         {
             if (pausado) { SetStatus("En pausa: pulsa Reanudar primero."); return; }
-            if (busy) return;
+            if (busy) { wantWatch = true; return; } // arranca cuando SetBusy(false) lo libere
             string baseFolder = txtFolder.Text.Trim();
             string project = comboProject.Text.Trim();
             string local = (project == "" || project == "(raíz completa)") ? baseFolder : Path.Combine(baseFolder, project);

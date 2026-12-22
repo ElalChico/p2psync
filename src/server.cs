@@ -78,6 +78,7 @@ namespace P2P
         Button btnFolder, btnNewCode, btnCopy, btnShareNow;
         Button btnPausa;
         static bool s_pausado;
+        static bool s_clienteVisto;
         bool busy;
         NotifyIcon tray;
         bool reallyExit;
@@ -225,6 +226,7 @@ namespace P2P
                     btnPausa.Text = "Reanudar";
                     SetStatus("PAUSADO: no se atienden conexiones. Pulsa 'Reanudar' para continuar.");
                     SetLuz("activo", Color.FromArgb(255, 200, 90));
+                    SetLuz("cliente", Color.FromArgb(90, 90, 90));
                     Console.WriteLine("   PAUSADO: las conexiones nuevas serán rechazadas.");
                 }
                 else
@@ -232,6 +234,7 @@ namespace P2P
                     btnPausa.Text = "Pausar";
                     SetStatus("Reanudado: atendiendo conexiones.");
                     SetLuz("activo", Color.FromArgb(120, 220, 140));
+                    SetLuz("cliente", s_clienteVisto ? Color.FromArgb(120, 220, 140) : Color.FromArgb(90, 90, 90));
                     Console.WriteLine("   Reanudado.");
                 }
             };
@@ -650,6 +653,7 @@ namespace P2P
                     }
                     c.WriteLine("OK|share=" + Cfg.ShareName + "|host=" + Environment.MachineName);
                     Log("  Autenticado. Clave correcta.");
+                    s_clienteVisto = true;
                     SetLuz("cliente", Color.FromArgb(120, 220, 140));
 
                     while (true)
@@ -730,7 +734,8 @@ namespace P2P
                 Log("  Error con " + remote + ": " + ex.Message);
             }
             Log("Desconectado: " + remote);
-            SetLuz("cliente", Color.FromArgb(90, 90, 90));
+            // La luz de cliente queda encendida: el cli abre conexion solo
+            // durante cada sincronizacion; apagarla aqui la ocultaba casi siempre.
         }
 
         void DoManifest(Conn c, string relPath)
