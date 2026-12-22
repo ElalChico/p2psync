@@ -239,14 +239,14 @@ namespace P2P
 
             lblStatus = new Label();
             lblStatus.Text = "Iniciando...";
-            lblLuzActivo = MakeLuz("Activo", 20);
+            lblLuzActivo = MakeLuz("Activo", 20, 110);
             Controls.Add(lblLuzActivo);
-            lblLuzCliente = MakeLuz("Cliente conectado", 140);
-            lblLuzSync = MakeLuz("Sincronizando", 280);
-            Controls.Add(lblLuzSync);
-            lblLuzPend = MakeLuz("CLI pendientes", 420);
-            Controls.Add(lblLuzPend);
+            lblLuzCliente = MakeLuz("Cliente conectado", 140, 185);
             Controls.Add(lblLuzCliente);
+            lblLuzSync = MakeLuz("Sincronizando", 335, 150);
+            Controls.Add(lblLuzSync);
+            lblLuzPend = MakeLuz("CLI pendientes", 495, 170);
+            Controls.Add(lblLuzPend);
             lblStatus.SetBounds(20, 252, 700, 20);
             lblStatus.ForeColor = Color.FromArgb(120, 220, 140);
             Controls.Add(lblStatus);
@@ -335,11 +335,11 @@ namespace P2P
             catch { }
         }
 
-        Label MakeLuz(string nombre, int x)
+        Label MakeLuz(string nombre, int x, int w)
         {
             Label l = new Label();
             l.Text = "● " + nombre;
-            l.SetBounds(x, 232, 130, 20);
+            l.SetBounds(x, 232, w, 20);
             l.ForeColor = Color.FromArgb(90, 90, 90);
             l.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
             return l;

@@ -172,32 +172,26 @@ namespace P2P
             btnDetect.Click += delegate { DetectProjects(true); };
             Controls.Add(btnDetect);
 
-            chkDelete = new CheckBox();
-            chkDelete.Text = "Propagar borrados (pregunta antes)";
-            chkDelete.SetBounds(150, 165, 300, 22);
-            chkDelete.ForeColor = Color.Silver;
-            Controls.Add(chkDelete);
-
-                        // ---- Luces de estado ----
-            lblLuzConn = MakeLuz("Conexión", 150);
+            // ---- Luces de estado (una sola fila, sin solapes) ----
+            lblLuzConn = MakeLuz("Conexión", 20, 120);
             Controls.Add(lblLuzConn);
-            lblLuzSync = MakeLuz("Sincronizando", 260);
+            lblLuzSync = MakeLuz("Sincronizando", 150, 150);
             Controls.Add(lblLuzSync);
-            lblLuzPend = MakeLuz("Cambios pendientes", 405);
+            lblLuzPend = MakeLuz("Cambios pendientes", 310, 185);
             Controls.Add(lblLuzPend);
 
             chkDelete = new CheckBox();
             chkDelete.Text = "Propagar borrados";
-            chkDelete.SetBounds(490, 162, 220, 22);
+            chkDelete.SetBounds(505, 166, 215, 22);
             chkDelete.ForeColor = Color.Silver;
             Controls.Add(chkDelete);
 
             // ---- Botones de sincronización ----
-            btnSync = MakeButton("Sincronizar ahora", 150, 195, 130);
+            btnSync = MakeButton("Sincronizar ahora", 20, 196, 150);
             btnSync.Click += delegate { RunSync(); };
             Controls.Add(btnSync);
 
-            btnWatch = MakeButton("Modo automático", 290, 195, 140);
+            btnWatch = MakeButton("Modo automático", 180, 196, 150);
             btnWatch.Click += delegate
             {
                 if (!watching) StartWatch();
@@ -205,7 +199,7 @@ namespace P2P
             };
             Controls.Add(btnWatch);
 
-            btnPause = MakeButton("Pausar", 440, 195, 100);
+            btnPause = MakeButton("Pausar", 340, 196, 110);
             btnPause.Click += delegate
             {
                 if (!pausado)
@@ -223,7 +217,7 @@ namespace P2P
             };
             Controls.Add(btnPause);
 
-            btnDisconnect = MakeButton("Desconectar", 550, 195, 170);
+            btnDisconnect = MakeButton("Desconectar", 460, 196, 150);
             btnDisconnect.Click += delegate
             {
                 watching = false;
@@ -240,7 +234,7 @@ namespace P2P
             Controls.Add(btnDisconnect);
 
             // ---- Disco ----
-            btnMount = MakeButton("Montar / Abrir", 150, 225, 120);
+            btnMount = MakeButton("Montar / Abrir", 20, 232, 140);
             btnMount.Click += delegate
             {
                 if (!string.IsNullOrEmpty(Cfg.Drive) && Directory.Exists(Cfg.Drive + ":\\"))
@@ -252,18 +246,18 @@ namespace P2P
             };
             Controls.Add(btnMount);
 
-            btnRepair = MakeButton("Reparar disco", 280, 225, 100);
+            btnRepair = MakeButton("Reparar disco", 170, 232, 140);
             btnRepair.Click += delegate { MountDrive(true, true); };
             Controls.Add(btnRepair);
 
             lblStatus = new Label();
             lblStatus.Text = "Listo.";
             lblStatus.ForeColor = Color.FromArgb(120, 220, 140);
-            lblStatus.SetBounds(20, 256, 700, 24);
+            lblStatus.SetBounds(20, 264, 700, 22);
             Controls.Add(lblStatus);
 
             progress = new ProgressBar();
-            progress.SetBounds(20, 282, 700, 16);
+            progress.SetBounds(20, 288, 700, 16);
             progress.Style = ProgressBarStyle.Marquee;
             progress.MarqueeAnimationSpeed = 25;
             progress.Visible = false;
@@ -397,11 +391,11 @@ namespace P2P
             }
             catch { }
         }
-        Label MakeLuz(string nombre, int x)
+        Label MakeLuz(string nombre, int x, int w)
         {
             Label l = new Label();
             l.Text = "● " + nombre;
-            l.SetBounds(x, 162, 130, 20);
+            l.SetBounds(x, 166, w, 20);
             l.ForeColor = Color.FromArgb(90, 90, 90);
             l.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
             return l;
