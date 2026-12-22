@@ -179,7 +179,7 @@ namespace P2P
             Controls.Add(chkDelete);
 
                         // ---- Luces de estado ----
-            lblLuzConn = MakeLuz("ConexiÃ³n", 150);
+            lblLuzConn = MakeLuz("Conexión", 150);
             Controls.Add(lblLuzConn);
             lblLuzSync = MakeLuz("Sincronizando", 260);
             Controls.Add(lblLuzSync);
@@ -192,16 +192,16 @@ namespace P2P
             chkDelete.ForeColor = Color.Silver;
             Controls.Add(chkDelete);
 
-            // ---- Botones de sincronizaciÃ³n ----
+            // ---- Botones de sincronización ----
             btnSync = MakeButton("Sincronizar ahora", 150, 195, 130);
             btnSync.Click += delegate { RunSync(); };
             Controls.Add(btnSync);
 
-            btnWatch = MakeButton("Modo automÃ¡tico", 290, 195, 140);
+            btnWatch = MakeButton("Modo automático", 290, 195, 140);
             btnWatch.Click += delegate
             {
                 if (!watching) StartWatch();
-                else { watching = false; btnWatch.Text = "Modo automÃ¡tico"; SetStatus("Modo automÃ¡tico detenido."); }
+                else { watching = false; btnWatch.Text = "Modo automático"; SetStatus("Modo automático detenido."); }
             };
             Controls.Add(btnWatch);
 
@@ -212,7 +212,7 @@ namespace P2P
                 {
                     pausado = true;
                     btnPause.Text = "Reanudar";
-                    SetStatus("PAUSADO: la sincronizaciÃ³n estÃ¡ en pausa. Pulsa 'Reanudar' para continuar.");
+                    SetStatus("PAUSADO: la sincronización está en pausa. Pulsa 'Reanudar' para continuar.");
                 }
                 else
                 {
@@ -227,15 +227,15 @@ namespace P2P
             btnDisconnect.Click += delegate
             {
                 watching = false;
-                btnWatch.Text = "Modo automÃ¡tico";
+                btnWatch.Text = "Modo automático";
                 if (!string.IsNullOrEmpty(Cfg.Drive) && Directory.Exists(Cfg.Drive + ":\\"))
                 {
                     string output;
                     Sys.Run("net.exe", "use " + Cfg.Drive + ": /delete /y", out output);
-                    SetStatus("Desconectado: disco liberado y sincronizaciÃ³n detenida.");
+                    SetStatus("Desconectado: disco liberado y sincronización detenida.");
                     Console.WriteLine("   Desconectado: disco " + Cfg.Drive + ": liberado.");
                 }
-                else SetStatus("No hay disco montado; modo automÃ¡tico detenido.");
+                else SetStatus("No hay disco montado; modo automático detenido.");
             };
             Controls.Add(btnDisconnect);
 
