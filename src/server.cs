@@ -119,8 +119,9 @@ namespace P2P
             Text = "P2PSync - Servidor";
             Width = 760;
             Height = 640;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimumSize = new Size(760, 620);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 22, 30);
             ForeColor = Color.White;
@@ -269,6 +270,7 @@ namespace P2P
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
             log.SetBounds(20, 296, 700, 150);
+            log.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(log);
 
             Label lblFiles = new Label();
@@ -281,11 +283,12 @@ namespace P2P
             logFiles = new RichTextBox();
             logFiles.ReadOnly = true;
             logFiles.WordWrap = false;
-            logFiles.ScrollBars = RichTextBoxScrollBars.Vertical;
+            logFiles.ScrollBars = RichTextBoxScrollBars.Both;
             logFiles.BackColor = Color.FromArgb(10, 12, 16);
             logFiles.ForeColor = Color.FromArgb(140, 230, 170);
             logFiles.Font = new Font("Consolas", 8.5f);
-            logFiles.SetBounds(20, 474, 700, 112);
+            logFiles.SetBounds(20, 474, 700, 100);
+            logFiles.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(logFiles);
 
             SetupTray();

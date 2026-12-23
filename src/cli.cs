@@ -121,8 +121,9 @@ namespace P2P
             Text = "P2PSync - Cliente  (UI 2.0)";
             Width = 760;
             Height = 680;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimumSize = new Size(760, 640);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 22, 30);
             ForeColor = Color.White;
@@ -274,24 +275,26 @@ namespace P2P
             log.BackColor = Color.FromArgb(10, 12, 16);
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
-            log.SetBounds(20, 308, 700, 190);
+            log.SetBounds(20, 308, 700, 170);
+            log.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(log);
 
             Label lblFiles = new Label();
             lblFiles.Text = "ARCHIVOS SINCRONIZÁNDOSE (↑ sube al servidor · ↓ baja a esta PC):";
             lblFiles.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
             lblFiles.ForeColor = Color.Silver;
-            lblFiles.SetBounds(20, 504, 600, 18);
+            lblFiles.SetBounds(20, 484, 600, 18);
             Controls.Add(lblFiles);
 
             logFiles = new RichTextBox();
             logFiles.ReadOnly = true;
             logFiles.WordWrap = false;
-            logFiles.ScrollBars = RichTextBoxScrollBars.Vertical;
+            logFiles.ScrollBars = RichTextBoxScrollBars.Both;
             logFiles.BackColor = Color.FromArgb(10, 12, 16);
             logFiles.ForeColor = Color.FromArgb(140, 230, 170);
             logFiles.Font = new Font("Consolas", 8.5f);
-            logFiles.SetBounds(20, 526, 700, 100);
+            logFiles.SetBounds(20, 506, 700, 110);
+            logFiles.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(logFiles);
 
             SetupTray();
