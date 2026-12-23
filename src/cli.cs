@@ -64,6 +64,7 @@ namespace P2P
         string CfgPath;
         TextBox txtIp, txtCode, txtFolder;
         RichTextBox log;
+        RichTextBox logFiles;
         ComboBox comboProject;
         CheckBox chkDelete, chkMount;
         Button btnBrowse, btnSave, btnSync, btnPending, btnWatch, btnDetect, btnMount, btnRepair, btnPause, btnDisconnect;
@@ -119,7 +120,7 @@ namespace P2P
         {
             Text = "P2PSync - Cliente  (UI 2.0)";
             Width = 760;
-            Height = 600;
+            Height = 680;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -273,8 +274,25 @@ namespace P2P
             log.BackColor = Color.FromArgb(10, 12, 16);
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
-            log.SetBounds(20, 308, 700, 242);
+            log.SetBounds(20, 308, 700, 190);
             Controls.Add(log);
+
+            Label lblFiles = new Label();
+            lblFiles.Text = "ARCHIVOS SINCRONIZÁNDOSE (↑ sube al servidor · ↓ baja a esta PC):";
+            lblFiles.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            lblFiles.ForeColor = Color.Silver;
+            lblFiles.SetBounds(20, 504, 600, 18);
+            Controls.Add(lblFiles);
+
+            logFiles = new RichTextBox();
+            logFiles.ReadOnly = true;
+            logFiles.WordWrap = false;
+            logFiles.ScrollBars = RichTextBoxScrollBars.Vertical;
+            logFiles.BackColor = Color.FromArgb(10, 12, 16);
+            logFiles.ForeColor = Color.FromArgb(140, 230, 170);
+            logFiles.Font = new Font("Consolas", 8.5f);
+            logFiles.SetBounds(20, 526, 700, 100);
+            Controls.Add(logFiles);
 
             SetupTray();
             FormClosing += delegate(object s, FormClosingEventArgs e)
@@ -474,6 +492,22 @@ namespace P2P
             }
             catch { }
         }
+        void LogFile(string linea)
+        {
+            try
+            {
+                if (logFiles.IsHandleCreated)
+                    logFiles.Invoke((MethodInvoker)delegate
+                    {
+                        logFiles.AppendText(linea + "\r\n");
+                        if (logFiles.Lines.Length > 1000) logFiles.Clear();
+                        logFiles.SelectionStart = logFiles.TextLength;
+                        logFiles.ScrollToCaret();
+                    });
+            }
+            catch { }
+        }
+
         void SetBusy(bool b)
         {
             busy = b;
@@ -1228,6 +1262,7 @@ namespace P2P
                             done++;
                             state.Hashes[e.Rel] = e.Hash;
                             Console.WriteLine("   ^ " + e.Rel + " (" + Util.Human(e.Size) + ")");                            hechoBytes += e.Size;
+                            LogFile("↑ Sube: " + e.Rel + " (" + Util.Human(e.Size) + ")");
                             if (onProgress != null) onProgress(totalBytes > 0 ? (int)(hechoBytes * 100 / totalBytes) : 0, "Subiendo " + e.Rel);
                         }
                         else Console.WriteLine("   [AVISO] Falló: " + e.Rel + " -> " + ack);
@@ -1295,6 +1330,7 @@ namespace P2P
                             state.Hashes[fe.Rel] = fe.Hash;
                             got++;
                             Console.WriteLine("   v " + fe.Rel + " (" + Util.Human(fe.Size) + ")");                            hechoBytes += fe.Size;
+                            LogFile("↓ Baja: " + fe.Rel + " (" + Util.Human(fe.Size) + ")");
                             if (onProgress != null) onProgress(totalBytes > 0 ? (int)(hechoBytes * 100 / totalBytes) : 0, "Trayendo " + fe.Rel);
                         }
                         else

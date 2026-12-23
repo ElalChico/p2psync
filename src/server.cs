@@ -74,6 +74,7 @@ namespace P2P
         Label lblLuzActivo, lblLuzCliente, lblLuzSync, lblLuzPend;
         ProgressBar progress;
         RichTextBox log;
+        RichTextBox logFiles;
         CheckBox chkAutoShare, chkAutoStart;
         Button btnFolder, btnNewCode, btnCopy, btnShareNow;
         Button btnPausa;
@@ -117,7 +118,7 @@ namespace P2P
         {
             Text = "P2PSync - Servidor";
             Width = 760;
-            Height = 560;
+            Height = 640;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -267,8 +268,25 @@ namespace P2P
             log.BackColor = Color.FromArgb(10, 12, 16);
             log.ForeColor = Color.FromArgb(200, 210, 220);
             log.Font = new Font("Consolas", 8.5f);
-            log.SetBounds(20, 296, 700, 214);
+            log.SetBounds(20, 296, 700, 150);
             Controls.Add(log);
+
+            Label lblFiles = new Label();
+            lblFiles.Text = "ARCHIVOS SINCRONIZÁNDOSE (↓ recibe del cliente · ↑ envía al cliente):";
+            lblFiles.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            lblFiles.ForeColor = Color.Silver;
+            lblFiles.SetBounds(20, 452, 600, 18);
+            Controls.Add(lblFiles);
+
+            logFiles = new RichTextBox();
+            logFiles.ReadOnly = true;
+            logFiles.WordWrap = false;
+            logFiles.ScrollBars = RichTextBoxScrollBars.Vertical;
+            logFiles.BackColor = Color.FromArgb(10, 12, 16);
+            logFiles.ForeColor = Color.FromArgb(140, 230, 170);
+            logFiles.Font = new Font("Consolas", 8.5f);
+            logFiles.SetBounds(20, 474, 700, 112);
+            Controls.Add(logFiles);
 
             SetupTray();
             FormClosing += delegate(object s, FormClosingEventArgs e)
@@ -635,6 +653,22 @@ namespace P2P
             Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
         }
 
+        void LogFile(string linea)
+        {
+            try
+            {
+                if (logFiles.IsHandleCreated)
+                    logFiles.Invoke((MethodInvoker)delegate
+                    {
+                        logFiles.AppendText(linea + "\r\n");
+                        if (logFiles.Lines.Length > 1000) logFiles.Clear();
+                        logFiles.SelectionStart = logFiles.TextLength;
+                        logFiles.ScrollToCaret();
+                    });
+            }
+            catch { }
+        }
+
         void HandleClient(TcpClient tcp)
         {
             string remote = "?";
@@ -819,6 +853,7 @@ namespace P2P
                     continue;
                 }
                 c.WriteLine("OK|" + e.Rel);
+                LogFile("↓ Recibe: " + e.Rel + " (" + Util.Human(e.Size) + ")");
                 recibidos++;
                 bytes += e.Size;
             }
@@ -871,6 +906,7 @@ namespace P2P
                 }
                 c.Flush();
                 c.ReadLine(); // OK/FAIL del cliente
+                LogFile("↑ Envía: " + reqRel + " (" + Util.Human(fe.Size) + ")");
                 enviados++;
                 bytes += fe.Size;
             }
