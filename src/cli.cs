@@ -284,10 +284,7 @@ namespace P2P
                 if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
                 {
                     e.Cancel = true;
-                    Hide();
-                    tray.ShowBalloonTip(2000, "P2PSync Cliente",
-                        "Sigue funcionando en segundo plano (la sincronización no se corta). Clic derecho en el ícono para abrir o salir.",
-                        ToolTipIcon.Info);
+                    HideToTray();
                 }
                 else
                 {
@@ -322,6 +319,66 @@ namespace P2P
                 WindowState = FormWindowState.Normal;
                 Activate();
             };
+        }
+
+        void HideToTray()
+        {
+            Hide();
+            // Aviso en bandeja: globo del sistema + tarjeta propia (el globo
+            // puede ser descartado en silencio por los ajustes de Windows).
+            try
+            {
+                tray.BalloonTipTitle = "P2PSync Cliente";
+                tray.BalloonTipText = "Sigue funcionando en segundo plano (la sincronización no se corta). Clic derecho en el ícono para abrir o salir.";
+                tray.BalloonTipIcon = ToolTipIcon.Info;
+                tray.Visible = true;
+                tray.ShowBalloonTip(4000);
+            }
+            catch { }
+            ShowTrayToast();
+            try { Console.WriteLine("   [AVISO] Ventana cerrada: el cliente sigue funcionando en segundo plano (bandeja)."); } catch { }
+        }
+
+        void ShowTrayToast()
+        {
+            try
+            {
+                Form toast = new Form();
+                toast.FormBorderStyle = FormBorderStyle.None;
+                toast.ShowInTaskbar = false;
+                toast.TopMost = true;
+                toast.StartPosition = FormStartPosition.Manual;
+                toast.BackColor = Color.FromArgb(18, 22, 30);
+                toast.Size = new Size(360, 86);
+                Rectangle work = Screen.PrimaryScreen.WorkingArea;
+                toast.Location = new Point(work.Right - toast.Width - 12, work.Bottom - toast.Height - 12);
+                Label t1 = new Label();
+                t1.Text = "P2PSync Cliente - segundo plano";
+                t1.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+                t1.ForeColor = Color.FromArgb(120, 220, 140);
+                t1.SetBounds(14, 10, 332, 20);
+                toast.Controls.Add(t1);
+                Label t2 = new Label();
+                t2.Text = "Sigue funcionando: la sincronización no se corta.\r\nClic derecho en el ícono de la bandeja para abrir o salir.";
+                t2.ForeColor = Color.White;
+                t2.SetBounds(14, 34, 332, 42);
+                toast.Controls.Add(t2);
+                toast.Paint += delegate(object s, PaintEventArgs pe)
+                {
+                    using (Pen pen = new Pen(Color.FromArgb(120, 220, 140), 2f))
+                        pe.Graphics.DrawRectangle(pen, 1, 1, toast.Width - 3, toast.Height - 3);
+                };
+                System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+                timer.Interval = 5000;
+                timer.Tick += delegate { timer.Stop(); try { toast.Close(); } catch { } };
+                toast.Disposed += delegate { timer.Dispose(); };
+                toast.Click += delegate { try { toast.Close(); } catch { } };
+                t1.Click += delegate { try { toast.Close(); } catch { } };
+                t2.Click += delegate { try { toast.Close(); } catch { } };
+                timer.Start();
+                toast.Show();
+            }
+            catch { }
         }
 
         Label MakeLabel(string text, int x, int y, int w)
