@@ -168,6 +168,7 @@ namespace P2P
         {
             string[] files = null;
             try { files = Directory.GetFiles(dir); }
+            catch (DirectoryNotFoundException) { /* junction/enlace roto: sin contenido que sincronizar */ }
             catch { Skipped.Add(dir); }
             if (files != null)
             {
@@ -184,6 +185,8 @@ namespace P2P
                         e.Hash = Sha256File(f);
                         cb(e);
                     }
+                    catch (DirectoryNotFoundException) { }
+                    catch (FileNotFoundException) { }
                     catch { Skipped.Add(f); }
                 }
             }
@@ -195,6 +198,7 @@ namespace P2P
         {
             string[] files = null;
             try { files = Directory.GetFiles(dir); }
+            catch (DirectoryNotFoundException) { /* junction/enlace roto: sin contenido que sincronizar */ }
             catch { Skipped.Add(dir); }
             if (files != null)
             {
@@ -211,6 +215,8 @@ namespace P2P
                         e.Hash = Sha256File(f);
                         list.Add(e);
                     }
+                    catch (DirectoryNotFoundException) { }
+                    catch (FileNotFoundException) { }
                     catch { Skipped.Add(f); }
                 }
             }
