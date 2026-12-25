@@ -130,6 +130,84 @@ namespace P2P
                 || name.Contains(".sync-conflict");
         }
 
+        // ----------------------------------------------------------------------
+        // .stignore: reglas de lo que NUNCA se sincroniza (node_modules, .venv,
+        // __pycache__, *.log...). El archivo vive en la raíz de la carpeta
+        // compartida. Antes existía el archivo pero el código NO lo leía: el
+        // servidor intentaba hashear los 50.000+ archivos de node_modules y
+        // la sincronización raíz tardaba decenas de minutos.
+        // Patrones: nombre exacto (node_modules), comodines (*.log, piper-key*)
+        // y comentarios (// o #).
+        // ----------------------------------------------------------------------
+        public static class Ignore
+        {
+            static List<string> _patterns = new List<string>();
+            static string _loadedRoot = "";
+
+            public static void Load(string root)
+            {
+                try
+                {
+                    if (_loadedRoot == root) return;   // ya cargado para esta raíz
+                    _patterns.Clear();
+                    _loadedRoot = root ?? "";
+                    // Busca .stignore en la raíz y, si no está, en las carpeta
+                    // padre: así al sincronizar un proyecto concreto también se
+                    // aplican las reglas de la carpeta compartida.
+                    string dir = _loadedRoot;
+                    string path = "";
+                    while (!string.IsNullOrEmpty(dir))
+                    {
+                        string cand = Path.Combine(dir, ".stignore");
+                        if (File.Exists(cand)) { path = cand; break; }
+                        string parent = Path.GetDirectoryName(dir);
+                        if (parent == dir) break;
+                        dir = parent;
+                    }
+                    if (path == "") return;
+                    foreach (string raw in File.ReadAllLines(path))
+                    {
+                        string line = raw.Trim();
+                        if (line == "" || line.StartsWith("//") || line.StartsWith("#")) continue;
+                        _patterns.Add(line);
+                    }
+                }
+                catch { }
+            }
+
+            static bool Match(string pattern, string name)
+            {
+                // glob simple: * => .*   ? => .   (case-insensitive)
+                string rx = "^" + System.Text.RegularExpressions.Regex.Escape(pattern)
+                    .Replace("\\*", ".*").Replace("\\?", ".") + "$";
+                return System.Text.RegularExpressions.Regex.IsMatch(name, rx,
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            }
+
+            public static bool IsIgnoredFile(string name)
+            {
+                foreach (string p in _patterns)
+                    if (Match(p, name)) return true;
+                return false;
+            }
+
+            public static bool IsIgnoredDir(string name)
+            {
+                foreach (string p in _patterns)
+                {
+                    if (p.Contains("*") && !p.Contains("/"))
+                    {
+                        // los comodines tipo *.log aplican a archivos, no a carpetas
+                        if (p.StartsWith("*.")) continue;
+                    }
+                    if (Match(p, name)) return true;
+                }
+                return false;
+            }
+
+            public static int Count { get { return _patterns.Count; } }
+        }
+
         public static string Sha256File(string path)
         {
             using (SHA256 sha = SHA256.Create())
@@ -150,6 +228,7 @@ namespace P2P
             List<FileEntry> list = new List<FileEntry>();
             Skipped.Clear();
             if (!Directory.Exists(root)) return list;
+            Ignore.Load(root);   // lee .stignore de la raíz (node_modules, *.log, ...)
             Walk(root, root, list);
             list.Sort(delegate(FileEntry a, FileEntry b) { return string.CompareOrdinal(a.Rel, b.Rel); });
             return list;
@@ -161,6 +240,7 @@ namespace P2P
         {
             Skipped.Clear();
             if (!Directory.Exists(root)) return;
+            Ignore.Load(root);   // lee .stignore de la raíz (node_modules, *.log, ...)
             WalkStreamRec(root, root, onEntry);
         }
 
@@ -176,6 +256,7 @@ namespace P2P
                 {
                     string rel = f.Substring(root.Length).TrimStart('\\', '/');
                     if (IsInternal(rel)) continue;
+                    if (Ignore.IsIgnoredFile(Path.GetFileName(f))) continue;   // .stignore
                     try
                     {
                         FileInfo fi = new FileInfo(f);
@@ -192,7 +273,11 @@ namespace P2P
             }
             string[] dirs = null;
             try { dirs = Directory.GetDirectories(dir); } catch { }
-            if (dirs != null) foreach (string d in dirs) WalkStreamRec(root, d, cb);
+            if (dirs != null) foreach (string d in dirs)
+            {
+                if (Ignore.IsIgnoredDir(Path.GetFileName(d))) continue;   // .stignore: no entrar (node_modules, .venv, ...)
+                WalkStreamRec(root, d, cb);
+            }
         }
         static void Walk(string root, string dir, List<FileEntry> list)
         {
@@ -206,6 +291,7 @@ namespace P2P
                 {
                     string rel = f.Substring(root.Length).TrimStart('\\', '/');
                     if (IsInternal(rel)) continue;
+                    if (Ignore.IsIgnoredFile(Path.GetFileName(f))) continue;   // .stignore
                     try
                     {
                         FileInfo fi = new FileInfo(f);
@@ -223,7 +309,11 @@ namespace P2P
             string[] dirs = null;
             try { dirs = Directory.GetDirectories(dir); }
             catch { }
-            if (dirs != null) foreach (string d in dirs) Walk(root, d, list);
+            if (dirs != null) foreach (string d in dirs)
+            {
+                if (Ignore.IsIgnoredDir(Path.GetFileName(d))) continue;   // .stignore: no entrar (node_modules, .venv, ...)
+                Walk(root, d, list);
+            }
         }
 
         public static string SafeJoin(string root, string rel)
@@ -526,10 +616,30 @@ namespace P2P
         public override void Write(char c) { Write(c.ToString()); }
         public override void Write(string s)
         {
-            try { a.Write(s); } catch { }
+            // ARCHIVO PRIMERO: si la UI se cuelga (Invoke bloqueante), el log
+            // de archivo sigue creciendo y se puede diagnosticar el problema.
             try { b.Write(s); } catch { }
+            try { a.Write(s); } catch { }
         }
         public override void WriteLine(string s) { Write(s + "\r\n"); }
+    }
+
+    // --------------------------------------------------------------------------
+    // Log de diagnóstico directo a archivo (cli-dbg.log): NO pasa por la UI ni
+    // por Console, así que sirve para saber dónde se cuelga el programa aunque
+    // la interfaz esté bloqueada.
+    // --------------------------------------------------------------------------
+    public static class Dbg
+    {
+        static readonly string Path_ = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cli-dbg.log");
+        public static void W(string msg)
+        {
+            try
+            {
+                File.AppendAllText(Path_, "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + msg + "\r\n");
+            }
+            catch { }
+        }
     }
 
     // --------------------------------------------------------------------------

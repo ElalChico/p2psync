@@ -1,13 +1,17 @@
 // ==============================================================================
 // P2PSync - SERVIDOR (server.exe) - VENTANA GUI
-// - Muestra la clave al instante.
-// - Comparte la carpeta automáticamente al iniciar (se puede desactivar).
-// - Inicio automático con Windows por defecto (se puede desactivar).
-// - Barra de progreso mientras configura carpeta compartida / firewall.
+// Modo MANUAL por defecto (no sincroniza solo).
+// - Botón "Publicar → Cliente": sube cambios del servidor al cliente.
+// - Botón "Sincronizar ← Cliente": trae cambios del cliente al servidor.
+// - Dos terminales: cambios pendientes SERVIDOR→CLIENTE y CLIENTE→SERVIDOR.
+// - Modo automático: FUSIONA cambios (no sobrescribe cambios no publicados del otro lado).
+// Protocolo: TCP directo a IP+puerto con clave de 12 dígitos (sin net use, sin Z:).
 // ==============================================================================
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -22,27 +26,13 @@ namespace P2P
         [STAThread]
         public static int Main(string[] args)
         {
-            // Capturar cualquier error y dejarlo registrado en vez de cerrarse
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
             {
-                try
-                {
-                    string msg = e.ExceptionObject == null ? "(desconocido)" : e.ExceptionObject.ToString();
-                    File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "server-error.log"),
-                        "[" + DateTime.Now + "]\r\n" + msg + "\r\n\r\n");
-                }
-                catch { }
+                try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "server-error.log"), "[" + DateTime.Now + "]\r\n" + (e.ExceptionObject == null ? "?" : e.ExceptionObject.ToString()) + "\r\n\r\n"); } catch { }
             };
             Application.ThreadException += delegate(object s, System.Threading.ThreadExceptionEventArgs e)
             {
-                try
-                {
-                    File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "server-error.log"),
-                        "[" + DateTime.Now + "] (UI)\r\n" + e.Exception + "\r\n\r\n");
-                    MessageBox.Show("Ocurrió un error (registrado en server-error.log):\r\n\r\n" + e.Exception.Message,
-                        "P2PSync", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-                catch { }
+                try { File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "server-error.log"), "[" + DateTime.Now + "] (UI)\r\n" + e.Exception + "\r\n\r\n"); MessageBox.Show("Ocurrió un error (registrado en server-error.log):\r\n\r\n" + e.Exception.Message, "P2PSync", MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
             };
 
             if (!Sys.IsAdmin())
@@ -51,649 +41,495 @@ namespace P2P
                 return 0;
             }
 
-            // Una sola instancia del servidor a la vez
             bool nueva;
-            s_mutex = new System.Threading.Mutex(true, "P2PSyncServerUnico", out nueva);
-            if (!nueva)
-            {
-                MessageBox.Show("El servidor P2PSync ya esta en ejecucion (bandeja del sistema).", "P2PSync", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return 0;
-            }
+            try { s_mutex = new System.Threading.Mutex(true, "Global\\P2PSyncServerUnico", out nueva); }
+            catch { s_mutex = new System.Threading.Mutex(true, "P2PSyncServerUnico", out nueva); }
+            if (!nueva) return 0;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new ServerForm(args));
             return 0;
         }
-    }
 
-    public class ServerForm : Form
-    {
-        Config Cfg;
-        string CfgPath;
-        Label lblCode, lblStatus, lblFolder, lblIp;
-        Label lblLuzActivo, lblLuzCliente, lblLuzSync, lblLuzPend;
-        ProgressBar progress;
-        RichTextBox log;
-        RichTextBox logFiles;
-        CheckBox chkAutoShare, chkAutoStart;
-        Button btnFolder, btnNewCode, btnCopy, btnShareNow;
-        Button btnPausa;
-        static bool s_pausado;
-        static bool s_clienteVisto;
-        bool busy;
-        NotifyIcon tray;
-        bool reallyExit;
-        // Varias PCs pueden sincronizar a la vez: serializa las operaciones de archivo
-        static object FileLock = new object();
-
-        public ServerForm(string[] args)
+        public class Config
         {
-            CfgPath = Config.ResolvePath("server-config.txt");
-            Cfg = Config.Load(CfgPath);
-            for (int i = 0; i < args.Length; i++)
+            public string Code = "";
+            public string Folder = "";
+            public string ShareName = "P2PShare";
+            public int Port = 7878;
+            public int UdpPort = 7879;
+            public string ServerIp = "";
+            public string LocalFolder = "";
+            public string RemoteSub = "";
+            public string Drive = "";
+            public bool AutoShare = true;
+            public bool AutoStart = true;
+
+            public static string ResolvePath(string fileName)
             {
-                if (args[i] == "--folder" && i + 1 < args.Length) Cfg.Folder = args[i + 1];
-                else if (args[i] == "--new-code") Cfg.Code = "";
+                string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "P2PSync");
+                try { Directory.CreateDirectory(appData); } catch { }
+                string newPath = Path.Combine(appData, fileName);
+                string oldPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName);
+                if (!File.Exists(newPath) && File.Exists(oldPath))
+                {
+                    try { File.Copy(oldPath, newPath); } catch { }
+                }
+                return newPath;
             }
-            if (string.IsNullOrEmpty(Cfg.Code)) Cfg.Code = GenerateCode();
-            Cfg.Save(CfgPath);
 
-            BuildUi();
-            StartListeners();
-
-            Shown += delegate
+            public static Config Load(string path)
             {
-                Console.SetOut(new RichLogWriter(log));
-                // Acceso directo en el escritorio (se crea solo si falta)
-                Sys.EnsureShortcut(Application.ExecutablePath, "P2PSync Servidor", "P2PSync - Servidor (compartir carpeta)");
-                UpdateIpLabel();
-                InitAsync();
-            };
+                Config c = new Config();
+                if (!File.Exists(path)) return c;
+                foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    string k = line.Substring(0, i).Trim();
+                    string v = line.Substring(i + 1).Trim();
+                    if (k == "code") c.Code = v;
+                    else if (k == "folder") c.Folder = v;
+                    else if (k == "share") c.ShareName = v;
+                    else if (k == "port") int.TryParse(v, out c.Port);
+                    else if (k == "udp_port") int.TryParse(v, out c.UdpPort);
+                    else if (k == "server_ip") c.ServerIp = v;
+                    else if (k == "local_folder") c.LocalFolder = v;
+                    else if (k == "remote_sub") c.RemoteSub = v;
+                    else if (k == "drive") c.Drive = v;
+                    else if (k == "auto_share") c.AutoShare = v == "1";
+                    else if (k == "auto_start") c.AutoStart = v == "1";
+                }
+                if (c.Port <= 0) c.Port = 7878;
+                if (c.UdpPort <= 0) c.UdpPort = 7879;
+                if (string.IsNullOrEmpty(c.ShareName)) c.ShareName = "P2PShare";
+                return c;
+            }
+
+            public void Save(string path)
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("code=" + Code);
+                sb.AppendLine("folder=" + Folder);
+                sb.AppendLine("share=" + ShareName);
+                sb.AppendLine("port=" + Port);
+                sb.AppendLine("udp_port=" + UdpPort);
+                sb.AppendLine("server_ip=" + ServerIp);
+                sb.AppendLine("local_folder=" + LocalFolder);
+                sb.AppendLine("remote_sub=" + RemoteSub);
+                sb.AppendLine("drive=" + Drive);
+                sb.AppendLine("auto_share=" + (AutoShare ? "1" : "0"));
+                sb.AppendLine("auto_start=" + (AutoStart ? "1" : "0"));
+                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            }
         }
 
-        // ----------------------------------------------------------------------
-        // Interfaz
-        // ----------------------------------------------------------------------
-        void BuildUi()
+        public class ServerForm : Form
         {
-            Text = "P2PSync - Servidor";
-            Width = 760;
-            Height = 640;
-            FormBorderStyle = FormBorderStyle.Sizable;
-            MaximizeBox = true;
-            MinimumSize = new Size(760, 620);
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(18, 22, 30);
-            ForeColor = Color.White;
-            Font = new Font("Segoe UI", 9f);
+            Config Cfg;
+            string CfgPath;
+            TextBox txtCode, txtFolder;
+            ComboBox comboProject;
+            CheckBox chkAutoShare, chkAutoStart;
+            Button btnPublicar, btnSincronizar, btnModoAuto, btnPause, btnStopServer;
+            RichTextBox txtPendienteServer, txtPendienteCliente, log;
+            ProgressBar progress;
+            Label lblStatus, lblLuzConn, lblLuzSync, lblLuzPend;
+            Label lblPendienteServer, lblPendienteCliente;
+            bool busy, watching, pausado, wantWatch, modoAuto;
+            NotifyIcon tray;
+            bool reallyExit;
+            static bool s_pausado;
+            static bool s_clienteVisto;
+            static object FileLock = new object();
+            static object s_manifestLock = new object();
+            static Dictionary<string, ManifestCache> s_manifestCache = new Dictionary<string, ManifestCache>(StringComparer.OrdinalIgnoreCase);
+            const int s_manifestTtlSeg = 120;
+            class ManifestCache { public List<FileEntry> Entries; public DateTime When; }
+            static byte[] buf = new byte[81920];
+            ToolTip tip;
 
-            Label title = new Label();
-            title.Text = "P2PSync · Servidor";
-            title.Font = new Font("Segoe UI", 15f, FontStyle.Bold);
-            title.ForeColor = Color.FromArgb(120, 220, 140);
-            title.SetBounds(20, 15, 400, 35);
-            Controls.Add(title);
-
-            lblIp = new Label();
-            lblIp.Font = new Font("Consolas", 10f, FontStyle.Bold);
-            lblIp.ForeColor = Color.FromArgb(120, 200, 255);
-            lblIp.TextAlign = ContentAlignment.MiddleRight;
-            lblIp.SetBounds(400, 20, 320, 22);
-            Controls.Add(lblIp);
-
-            Label lblClave = new Label();
-            lblClave.Text = "CLAVE DE CONEXIÓN (escríbela en la otra PC):";
-            lblClave.SetBounds(20, 60, 420, 20);
-            lblClave.ForeColor = Color.Silver;
-            Controls.Add(lblClave);
-
-            lblCode = new Label();
-            lblCode.Text = Cfg.Code;
-            lblCode.Font = new Font("Consolas", 26f, FontStyle.Bold);
-            lblCode.ForeColor = Color.FromArgb(120, 220, 140);
-            lblCode.SetBounds(20, 82, 420, 50);
-            Controls.Add(lblCode);
-
-            btnCopy = MakeButton("Copiar", 460, 88, 90);
-            btnCopy.Click += delegate
+            public ServerForm(string[] args)
             {
-                try { Clipboard.SetText(Cfg.Code); SetStatus("Clave copiada al portapapeles."); } catch { }
-            };
-            Controls.Add(btnCopy);
-
-            btnNewCode = MakeButton("Regenerar clave", 556, 88, 160);
-            btnNewCode.Click += delegate
-            {
-                Cfg.Code = GenerateCode();
-                Cfg.Save(CfgPath);
-                lblCode.Text = Cfg.Code;
-                SetStatus("Clave regenerada. Deberás configurarla de nuevo en la otra PC.");
-                if (chkAutoShare.Checked) SetupAsync();
-            };
-            Controls.Add(btnNewCode);
-
-            lblFolder = new Label();
-            lblFolder.SetBounds(20, 145, 560, 20);
-            lblFolder.ForeColor = Color.Silver;
-            UpdateFolderLabel();
-            Controls.Add(lblFolder);
-
-            btnFolder = MakeButton("Elegir carpeta...", 590, 140, 130);
-            btnFolder.Click += delegate
-            {
-                FolderBrowserDialog dlg = new FolderBrowserDialog();
-                dlg.Description = "Elige la carpeta a compartir";
-                dlg.SelectedPath = Cfg.Folder;
-                if (dlg.ShowDialog() == DialogResult.OK)
+                CfgPath = Config.ResolvePath("server-config.txt");
+                Cfg = Config.Load(CfgPath);
+                BuildUi();
+                Shown += delegate
                 {
-                    Cfg.Folder = dlg.SelectedPath;
-                    Cfg.Save(CfgPath);
-                    UpdateFolderLabel();
-                    if (chkAutoShare.Checked) SetupAsync();
-                }
-            };
-            Controls.Add(btnFolder);
-
-            chkAutoShare = new CheckBox();
-            chkAutoShare.Text = "Compartir automáticamente (al iniciar y al cambiar de carpeta)";
-            chkAutoShare.Checked = Cfg.AutoShare;
-            chkAutoShare.ForeColor = Color.White;
-            chkAutoShare.SetBounds(20, 175, 500, 22);
-            chkAutoShare.CheckedChanged += delegate { Cfg.AutoShare = chkAutoShare.Checked; Cfg.Save(CfgPath); };
-            Controls.Add(chkAutoShare);
-
-            chkAutoStart = new CheckBox();
-            chkAutoStart.Text = "Iniciar con Windows (arranca solo al encender la PC)";
-            chkAutoStart.Checked = Cfg.AutoStart;
-            chkAutoStart.ForeColor = Color.White;
-            chkAutoStart.SetBounds(20, 200, 500, 22);
-            chkAutoStart.CheckedChanged += delegate
-            {
-                Cfg.AutoStart = chkAutoStart.Checked;
-                Cfg.Save(CfgPath);
-                ApplyAutoStart();
-            };
-            Controls.Add(chkAutoStart);
-
-            btnShareNow = MakeButton("Compartir / Reparar", 590, 172, 130);
-            btnShareNow.Click += delegate { SetupAsync(); };
-            Controls.Add(btnShareNow);
-
-            btnPausa = MakeButton("Pausar", 590, 200, 130);
-            btnPausa.Click += delegate
-            {
-                s_pausado = !s_pausado;
-                if (s_pausado)
-                {
-                    btnPausa.Text = "Reanudar";
-                    SetStatus("PAUSADO: no se atienden conexiones. Pulsa 'Reanudar' para continuar.");
-                    SetLuz("activo", Color.FromArgb(255, 200, 90));
+                    Sys.EnsureShortcut(Application.ExecutablePath, "P2PSync Servidor", "P2PSync - Servidor (compartir carpeta)");
+                    txtFolder.Text = Cfg.Folder;
+                    chkAutoShare.Checked = Cfg.AutoShare;
+                    chkAutoStart.Checked = Cfg.AutoStart;
+                    modoAuto = false;
+                    btnModoAuto.Text = "Modo Auto: OFF";
+                    btnModoAuto.BackColor = Color.FromArgb(120, 60, 60);
+                    lblStatus.Text = "Esperando clientes...";
                     SetLuz("cliente", Color.FromArgb(90, 90, 90));
-                    Console.WriteLine("   PAUSADO: las conexiones nuevas serán rechazadas.");
-                }
-                else
-                {
-                    btnPausa.Text = "Pausar";
-                    SetStatus("Reanudado: atendiendo conexiones.");
-                    SetLuz("activo", Color.FromArgb(120, 220, 140));
-                    SetLuz("cliente", s_clienteVisto ? Color.FromArgb(120, 220, 140) : Color.FromArgb(90, 90, 90));
-                    Console.WriteLine("   Reanudado.");
-                }
-            };
-            Controls.Add(btnPausa);
-
-            lblStatus = new Label();
-            lblStatus.Text = "Iniciando...";
-            lblLuzActivo = MakeLuz("Activo", 20, 110);
-            Controls.Add(lblLuzActivo);
-            lblLuzCliente = MakeLuz("Cliente conectado", 140, 185);
-            Controls.Add(lblLuzCliente);
-            lblLuzSync = MakeLuz("Sincronizando", 335, 150);
-            Controls.Add(lblLuzSync);
-            lblLuzPend = MakeLuz("CLI pendientes", 495, 170);
-            Controls.Add(lblLuzPend);
-            lblStatus.SetBounds(20, 252, 700, 20);
-            lblStatus.ForeColor = Color.FromArgb(120, 220, 140);
-            Controls.Add(lblStatus);
-
-            progress = new ProgressBar();
-            progress.SetBounds(20, 274, 700, 16);
-            progress.Style = ProgressBarStyle.Marquee;
-            progress.MarqueeAnimationSpeed = 25;
-            progress.Visible = false;
-            Controls.Add(progress);
-
-            log = new RichTextBox();
-            log.ReadOnly = true;
-            log.ScrollBars = RichTextBoxScrollBars.Vertical;
-            log.BackColor = Color.FromArgb(10, 12, 16);
-            log.ForeColor = Color.FromArgb(200, 210, 220);
-            log.Font = new Font("Consolas", 8.5f);
-            log.SetBounds(20, 296, 700, 150);
-            log.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-            Controls.Add(log);
-
-            Label lblFiles = new Label();
-            lblFiles.Text = "ARCHIVOS SINCRONIZÁNDOSE (↓ recibe del cliente · ↑ envía al cliente):";
-            lblFiles.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-            lblFiles.ForeColor = Color.Silver;
-            lblFiles.SetBounds(20, 452, 600, 18);
-            Controls.Add(lblFiles);
-
-            logFiles = new RichTextBox();
-            logFiles.ReadOnly = true;
-            logFiles.WordWrap = false;
-            logFiles.ScrollBars = RichTextBoxScrollBars.Both;
-            logFiles.BackColor = Color.FromArgb(10, 12, 16);
-            logFiles.ForeColor = Color.FromArgb(140, 230, 170);
-            logFiles.Font = new Font("Consolas", 8.5f);
-            logFiles.SetBounds(20, 474, 700, 100);
-            logFiles.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-            Controls.Add(logFiles);
-
-            SetupTray();
-            FormClosing += delegate(object s, FormClosingEventArgs e)
-            {
-                Cfg.Save(CfgPath);
-                // Al cerrar la ventana NO se corta la conexión: queda en segundo plano
-                if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
-                {
-                    e.Cancel = true;
-                    Hide();
-                    tray.ShowBalloonTip(2000, "P2PSync Servidor",
-                        "Sigue funcionando en segundo plano. Clic derecho en el ícono para abrir o salir.",
-                        ToolTipIcon.Info);
-                }
-                else
-                {
-                    if (tray != null) tray.Visible = false;
-                }
-            };
-        }
-
-        void SetupTray()
-        {
-            tray = new NotifyIcon();
-            tray.Icon = Sys.MakeTrayIcon();
-            tray.Text = "P2PSync - Servidor (segundo plano)";
-            tray.Visible = true;
-            ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("Abrir ventana", null, delegate
-            {
-                Show();
-                WindowState = FormWindowState.Normal;
-                Activate();
-            });
-            menu.Items.Add("Salir (cerrar servidor)", null, delegate
-            {
-                reallyExit = true;
-                Close();
-            });
-            tray.ContextMenuStrip = menu;
-            tray.DoubleClick += delegate
-            {
-                Show();
-                WindowState = FormWindowState.Normal;
-                Activate();
-            };
-        }
-
-        Button MakeButton(string text, int x, int y, int w)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.SetBounds(x, y, w, 26);
-            b.FlatStyle = FlatStyle.Flat;
-            b.BackColor = Color.FromArgb(40, 48, 60);
-            b.ForeColor = Color.White;
-            b.FlatAppearance.BorderColor = Color.FromArgb(80, 90, 105);
-            return b;
-        }
-
-        void UpdateIpLabel()
-        {
-            try
-            {
-                lblIp.Text = "IP: " + Sys.LocalIp() + "  ·  \\\\" + Environment.MachineName + "\\" + Cfg.ShareName;
+                    SetLuz("sync", Color.FromArgb(90, 90, 90));
+                    if (Cfg.AutoStart) ApplyAutoStart();
+                    StartServer();
+                };
             }
-            catch { }
-        }
 
-        Label MakeLuz(string nombre, int x, int w)
-        {
-            Label l = new Label();
-            l.Text = "● " + nombre;
-            l.SetBounds(x, 232, w, 20);
-            l.ForeColor = Color.FromArgb(90, 90, 90);
-            l.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-            return l;
-        }
-
-        void SetLuz(string cual, Color color)
-        {
-            try
+            Button MakeButton(string text, int x, int y, int w, Color back)
             {
-                Invoke((MethodInvoker)delegate
-                {
-                    Label l = cual == "activo" ? lblLuzActivo : cual == "cliente" ? lblLuzCliente : cual == "sync" ? lblLuzSync : lblLuzPend;
-                    if (l != null) l.ForeColor = color;
-                });
+                Button b = new Button();
+                b.Text = text;
+                b.SetBounds(x, y, w, 28);
+                b.FlatStyle = FlatStyle.Flat;
+                b.BackColor = back;
+                b.ForeColor = Color.White;
+                b.FlatAppearance.BorderColor = Color.FromArgb(80, 90, 105);
+                return b;
             }
-            catch { }
-        }
-        void UpdateFolderLabel()
-        {
-            lblFolder.Text = "Carpeta compartida: " + (string.IsNullOrEmpty(Cfg.Folder) ? "(sin elegir)" : Cfg.Folder);
-        }
 
-        void SetStatus(string s)
-        {
-            try
+            Label MakeLabel(string text, int x, int y, int w)
             {
-                if (lblStatus.IsHandleCreated)
-                    lblStatus.Invoke((MethodInvoker)delegate
+                Label l = new Label();
+                l.Text = text;
+                l.SetBounds(x, y, w, 20);
+                l.ForeColor = Color.Silver;
+                return l;
+            }
+
+            Label MakeLuz(string texto, int x, int y, int w)
+            {
+                Label l = new Label();
+                l.Text = "● " + texto;
+                l.SetBounds(x, y, w, 20);
+                l.ForeColor = Color.FromArgb(90, 90, 90);
+                return l;
+            }
+
+            TextBox MakeText(string text, int x, int y, int w)
+            {
+                TextBox t = new TextBox();
+                t.Text = text;
+                t.SetBounds(x, y, w, 23);
+                t.BackColor = Color.FromArgb(30, 36, 46);
+                t.ForeColor = Color.White;
+                t.BorderStyle = BorderStyle.FixedSingle;
+                return t;
+            }
+
+            void AgregarTip(Control c, string texto)
+            {
+                try
+                {
+                    if (tip == null) tip = new ToolTip();
+                    tip.SetToolTip(c, texto);
+                }
+                catch { }
+            }
+
+            void D(string msg) { P2P.Dbg.W(msg); }
+
+            void SetStatus(string s)
+            {
+                try
+                {
+                    if (lblStatus.IsHandleCreated) lblStatus.Invoke((MethodInvoker)delegate { lblStatus.Text = s; });
+                }
+                catch { }
+            }
+
+            void Estado(string texto, Color color)
+            {
+                try
+                {
+                    Invoke((MethodInvoker)delegate { lblStatus.Text = texto; lblStatus.ForeColor = color; });
+                }
+                catch { }
+            }
+
+            void SetLuz(string cual, Color color)
+            {
+                try
+                {
+                    Invoke((MethodInvoker)delegate
                     {
-                        lblStatus.Text = s;
-                        Color col = Color.FromArgb(120, 220, 140);
-                        string low = s.ToLowerInvariant();
-                        if (low.Contains("pausa") || low.Contains("desactivado") || low.Contains("aviso"))
-                            col = Color.FromArgb(255, 200, 90);
-                        else if (low.Contains("error") || low.Contains("no existe") || low.Contains("sin compartir"))
-                            col = Color.FromArgb(255, 110, 110);
-                        lblStatus.ForeColor = col;
+                        Label l = cual == "conn" ? lblLuzConn : cual == "sync" ? lblLuzSync : lblLuzPend;
+                        if (l != null) l.ForeColor = color;
                     });
+                }
+                catch { }
             }
-            catch { }
-        }
 
-        // ----------------------------------------------------------------------
-        // Flujo inicial
-        // ----------------------------------------------------------------------
-        void InitAsync()
-        {
-            ApplyAutoStart();
-            if (string.IsNullOrEmpty(Cfg.Folder))
+            void Msg(string text, MessageBoxIcon icon)
             {
-                Console.WriteLine("[INFO] Aun no hay carpeta compartida. Pulsa 'Elegir carpeta...'.");
-                SetStatus("Sin compartir: elige la carpeta a compartir.");
+                string tag = icon == MessageBoxIcon.Error ? "[ERROR] " : icon == MessageBoxIcon.Warning ? "[AVISO] " : "[OK] ";
+                Console.WriteLine();
+                Console.WriteLine("   " + tag + text.Replace("\r", "").Replace("\n", "\r\n   "));
+                Console.WriteLine();
+                try { Invoke((MethodInvoker)delegate { log.AppendText("   " + tag + text.Replace("\r", "").Replace("\n", "\r\n   ") + "\r\n"); log.SelectionStart = log.TextLength; log.ScrollToCaret(); }); } catch { }
             }
-            else if (!Directory.Exists(Cfg.Folder))
-            {
-                Console.WriteLine("[AVISO] La carpeta guardada ya no existe: " + Cfg.Folder);
-                Console.WriteLine("        Pulsa 'Elegir carpeta...' para indicar la nueva ubicacion.");
-                SetStatus("La carpeta configurada no existe. Elige otra.");
-            }
-            else if (chkAutoShare.Checked)
-            {
-                SetupAsync();
-            }
-            else
-            {
-                SetStatus("Compartir automatico desactivado. Pulsa 'Compartir / Reparar'.");
-            }
-        }
 
-
-
-        // ----------------------------------------------------------------------
-        // Compartir (en segundo plano, con progreso animado)
-        // ----------------------------------------------------------------------
-        void SetupAsync()
-        {
-            if (busy) return;
-            if (string.IsNullOrEmpty(Cfg.Folder))
+            void AppendPendiente(RichTextBox box, string texto, Color color)
             {
-                Console.WriteLine("   [AVISO] Primero elige la carpeta a compartir con 'Elegir carpeta...'");
-                return;
-            }
-            busy = true;
-            progress.Visible = true;
-            btnShareNow.Enabled = false;
-            SetStatus("Configurando carpeta compartida, permisos y firewall...");
-            Thread t = new Thread(delegate()
-            {
-                try { SetupShare(); }
-                catch (Exception ex) { Console.WriteLine("   [ERROR] " + ex.Message); }
-                finally
+                try
                 {
-                    busy = false;
-                    try
+                    if (box.IsHandleCreated)
                     {
-                        Invoke((MethodInvoker)delegate
+                        box.Invoke((MethodInvoker)delegate
                         {
-                            progress.Visible = false;
-                            btnShareNow.Enabled = true;
-                            UpdateIpLabel();
-                            SetStatus("Listo. Esperando conexión del cliente...");
-                            SetLuz("activo", Color.FromArgb(120, 220, 140));
+                            box.SelectionStart = box.TextLength;
+                            box.SelectionColor = color;
+                            box.AppendText(texto + "\r\n");
+                            box.SelectionStart = box.TextLength;
+                            box.ScrollToCaret();
                         });
                     }
-                    catch { }
                 }
-            });
-            t.IsBackground = true;
-            t.Start();
-        }
-
-        // ----------------------------------------------------------------------
-        // Inicio con Windows
-        // ----------------------------------------------------------------------
-        void ApplyAutoStart()
-        {
-            string exe = Application.ExecutablePath;
-            string output;
-            if (chkAutoStart.Checked)
-            {
-                int rc = Sys.Run("schtasks.exe", "/create /tn \"P2PSync Server\" /tr \"\\\"" + exe + "\\\"\" /sc onlogon /rl highest /f", out output);
-                if (rc == 0) SetStatus("Inicio automático activado.");
-            }
-            else
-            {
-                Sys.Run("schtasks.exe", "/delete /tn \"P2PSync Server\" /f", out output);
-                SetStatus("Inicio automático desactivado.");
-            }
-        }
-
-        // ----------------------------------------------------------------------
-        // Clave
-        // ----------------------------------------------------------------------
-        string GenerateCode()
-        {
-            const string upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-            const string lower = "abcdefghjkmnpqrstuvwxyz";
-            const string digits = "23456789";
-            Random r = new Random(Guid.NewGuid().GetHashCode());
-            StringBuilder raw = new StringBuilder();
-            raw.Append(upper[r.Next(upper.Length)]);
-            raw.Append(lower[r.Next(lower.Length)]);
-            raw.Append(digits[r.Next(digits.Length)]);
-            const string all = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
-            while (raw.Length < 12) raw.Append(all[r.Next(all.Length)]);
-            char[] arr = raw.ToString().ToCharArray();
-            for (int i = arr.Length - 1; i > 0; i--)
-            {
-                int j = r.Next(i + 1);
-                char t = arr[i]; arr[i] = arr[j]; arr[j] = t;
-            }
-            string s = new string(arr);
-            return s.Substring(0, 4) + "-" + s.Substring(4, 4) + "-" + s.Substring(8, 4);
-        }
-
-        // ----------------------------------------------------------------------
-        // Compartir carpeta + cuenta + firewall
-        // ----------------------------------------------------------------------
-        void SetupShare()
-        {
-            string output;
-            const string user = "p2psync";
-
-            Console.WriteLine("-> Preparando cuenta de acceso...");
-            int rc = Sys.Run("net.exe", "user " + user, out output);
-            if (rc != 0)
-            {
-                Sys.Run("net.exe", "user " + user + " \"" + Cfg.Code + "\" /add /comment:\"P2PSync acceso compartido\"", out output);
-                Sys.Run("net.exe", "localgroup users " + user + " /add", out output);
-            }
-            else
-            {
-                Sys.Run("net.exe", "user " + user + " \"" + Cfg.Code + "\"", out output);
-            }
-            Console.WriteLine("   [OK] Cuenta de acceso lista.");
-
-            Console.WriteLine("-> Compartiendo carpeta...");
-            Sys.Run("net.exe", "share " + Cfg.ShareName + " /delete /y", out output);
-            rc = Sys.Run("net.exe", "share " + Cfg.ShareName + "=\"" + Cfg.Folder + "\" /GRANT:" + user + ",FULL", out output);
-            if (rc != 0)
-            {
-                Console.WriteLine("   [ERROR] No se pudo compartir la carpeta:");
-                Console.WriteLine("   " + output.Trim());
-                return;
-            }
-            Console.WriteLine("   [OK] Compartida: \\\\" + Environment.MachineName + "\\" + Cfg.ShareName);
-
-            Console.WriteLine("-> Ajustando permisos de la carpeta...");
-            // Permiso directo sobre la carpeta SIN propagar a miles de archivos (rápido)
-            Sys.Run("icacls.exe", "\"" + Cfg.Folder + "\" /grant " + user + ":F", out output);
-            // La cuenta de acceso entra al grupo Administradores (acceso completo a los archivos)
-            Sys.Run("powershell.exe", "-NoProfile -Command \"Add-LocalGroupMember -SID S-1-5-32-544 -Member 'p2psync' -ErrorAction SilentlyContinue\"", out output);
-            Console.WriteLine("   [OK] Permisos ajustados.");
-
-            if (!Util.CanWrite(Cfg.Folder))
-            {
-                Console.WriteLine("");
-                Console.WriteLine("   [ADVERTENCIA] La carpeta compartida es de SOLO LECTURA.");
-                Console.WriteLine("   La otra PC podrá ver archivos pero NO subir cambios.");
-                Console.WriteLine("   Solución: clic derecho en la carpeta - Propiedades -");
-                Console.WriteLine("   desmarcar 'Solo lectura' - Aplicar. O elegir otra carpeta.");
-                Console.WriteLine("");
+                catch { }
             }
 
-            Console.WriteLine("-> Abriendo firewall (445, 7879, 7878)...");
-            string[] rules = new string[]
+            void LimpiarPendiente(RichTextBox box)
             {
-                "advfirewall firewall delete rule name=\"P2P-SMB-445\"",
-                "advfirewall firewall add rule name=\"P2P-SMB-445\" dir=in action=allow protocol=TCP localport=445",
-                "advfirewall firewall delete rule name=\"P2P-DISCOVERY\"",
-                "advfirewall firewall add rule name=\"P2P-DISCOVERY\" dir=in action=allow protocol=UDP localport=" + Cfg.UdpPort,
-                "advfirewall firewall delete rule name=\"P2P-HANDSHAKE\"",
-                "advfirewall firewall add rule name=\"P2P-HANDSHAKE\" dir=in action=allow protocol=TCP localport=" + Cfg.Port
-            };
-            foreach (string r in rules) Sys.Run("netsh.exe", r, out output);
-            Console.WriteLine("   [OK] Firewall permitido.");
-
-            Sys.Run("powershell.exe", "-NoProfile -Command \"Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -ne 'Private' } | Set-NetConnectionProfile -NetworkCategory Private\"", out output);
-            Console.WriteLine("-> Todo configurado. IP local: " + Sys.LocalIp());
-        }
-
-        // ----------------------------------------------------------------------
-        // Escucha: TCP (sincronización) + UDP (descubrimiento)
-        // ----------------------------------------------------------------------
-        void StartListeners()
-        {
-            Thread tcpThread = new Thread(delegate()
-            {
-                TcpListener listener = null;
                 try
                 {
-                    listener = new TcpListener(IPAddress.Any, Cfg.Port);
-                    listener.Start();
-                }
-                catch (Exception ex)
-                {
-                    Log("[AVISO] No se pudo escuchar en el puerto " + Cfg.Port + ": " + ex.Message);
-                    Log("[AVISO] ¿Ya hay otra instancia del servidor abierta? Esta ventana puede cerrarse.");
-                    return;
-                }
-                while (true)
-                {
-                    try
+                    if (box.IsHandleCreated)
                     {
-                        TcpClient tcp = listener.AcceptTcpClient();
-                        if (s_pausado) { tcp.Close(); continue; }
-                        ThreadPool.QueueUserWorkItem(delegate(object o) { HandleClient((TcpClient)o); }, tcp);
+                        box.Invoke((MethodInvoker)delegate { box.Clear(); });
                     }
-                    catch { }
                 }
-            });
-            tcpThread.IsBackground = true;
-            tcpThread.Start();
+                catch { }
+            }
 
-            Thread udpThread = new Thread(delegate()
+            void BuildUi()
             {
-                UdpClient udp = null;
+                Text = "P2PSync · Servidor";
+                Width = 940;
+                Height = 700;
+                FormBorderStyle = FormBorderStyle.Sizable;
+                MaximizeBox = true;
+                MinimumSize = new Size(820, 620);
+                StartPosition = FormStartPosition.CenterScreen;
+                BackColor = Color.FromArgb(18, 22, 30);
+                ForeColor = Color.White;
+                Font = new Font("Segoe UI", 9f);
+
+                Label title = new Label();
+                title.Text = "P2PSync · Servidor";
+                title.Font = new Font("Segoe UI", 13f, FontStyle.Bold);
+                title.ForeColor = Color.FromArgb(120, 220, 140);
+                title.SetBounds(15, 10, 300, 28);
+                Controls.Add(title);
+
+                Controls.Add(MakeLabel("Clave:", 15, 46, 50));
+                txtCode = MakeText(Cfg.Code, 50, 44, 160);
+                Controls.Add(txtCode);
+                AgregarTip(txtCode, "Clave de 12 dígitos que los clientes usan para conectar");
+
+                Controls.Add(MakeLabel("Carpeta compartida:", 220, 46, 90));
+                txtFolder = MakeText(Cfg.Folder, 310, 44, 250);
+                Controls.Add(txtFolder);
+                AgregarTip(txtFolder, "Carpeta que se comparte con los clientes");
+
+                Button btnExaminar = MakeButton("Examinar...", 565, 44, 100, Color.FromArgb(80, 80, 80));
+                btnExaminar.Click += delegate
+                {
+                    FolderBrowserDialog dlg = new FolderBrowserDialog();
+                    dlg.SelectedPath = txtFolder.Text;
+                    if (dlg.ShowDialog() == DialogResult.OK)
+                    {
+                        txtFolder.Text = dlg.SelectedPath;
+                        SaveConfig();
+                    }
+                };
+                Controls.Add(btnExaminar);
+
+                chkAutoShare = new CheckBox();
+                chkAutoShare.Text = "Compartir automáticamente";
+                chkAutoShare.SetBounds(675, 46, 150, 22);
+                chkAutoShare.ForeColor = Color.White;
+                chkAutoShare.Checked = Cfg.AutoShare;
+                chkAutoShare.CheckedChanged += delegate { Cfg.AutoShare = chkAutoShare.Checked; SaveConfig(); };
+                Controls.Add(chkAutoShare);
+
+                chkAutoStart = new CheckBox();
+                chkAutoStart.Text = "Iniciar con Windows";
+                chkAutoStart.SetBounds(830, 46, 130, 22);
+                chkAutoStart.ForeColor = Color.White;
+                chkAutoStart.Checked = Cfg.AutoStart;
+                chkAutoStart.CheckedChanged += delegate { Cfg.AutoStart = chkAutoStart.Checked; SaveConfig(); ApplyAutoStart(); };
+                Controls.Add(chkAutoStart);
+
+                btnPublicar = MakeButton("Publicar → Cliente", 15, 82, 150, Color.FromArgb(60, 160, 60));
+                btnPublicar.Click += delegate { Publicar(); };
+                Controls.Add(btnPublicar);
+                AgregarTip(btnPublicar, "Sube los cambios del SERVIDOR al cliente.");
+
+                btnSincronizar = MakeButton("Sincronizar ← Cliente", 175, 82, 150, Color.FromArgb(60, 120, 200));
+                btnSincronizar.Click += delegate { Sincronizar(); };
+                Controls.Add(btnSincronizar);
+                AgregarTip(btnSincronizar, "Trae los cambios del CLIENTE al servidor.");
+
+                btnModoAuto = MakeButton("Modo Auto: OFF", 335, 82, 150, Color.FromArgb(120, 60, 60));
+                btnModoAuto.Click += delegate { ToggleModoAuto(); };
+                Controls.Add(btnModoAuto);
+                AgregarTip(btnModoAuto, "Modo automático (DESACTIVADO por defecto).");
+
+                btnPause = MakeButton("Pausar", 495, 82, 90, Color.FromArgb(160, 100, 40));
+                btnPause.Click += delegate { pausado = !pausado; btnPause.Text = pausado ? "Reanudar" : "Pausar"; SetStatus(pausado ? "PAUSADO" : "Reanudado"); };
+                Controls.Add(btnPause);
+
+                btnStopServer = MakeButton("Detener servidor", 595, 82, 110, Color.FromArgb(160, 60, 60));
+                btnStopServer.Click += delegate { reallyExit = true; Close(); };
+                Controls.Add(btnStopServer);
+
+                lblPendienteServer = new Label();
+                lblPendienteServer.Text = "Pendientes SERVIDOR → CLIENTE (sin publicar)";
+                lblPendienteServer.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+                lblPendienteServer.ForeColor = Color.FromArgb(60, 160, 60);
+                lblPendienteServer.SetBounds(15, 120, 430, 20);
+                Controls.Add(lblPendienteServer);
+
+                txtPendienteServer = new RichTextBox();
+                txtPendienteServer.ReadOnly = true;
+                txtPendienteServer.BackColor = Color.FromArgb(10, 12, 16);
+                txtPendienteServer.ForeColor = Color.FromArgb(120, 220, 140);
+                txtPendienteServer.Font = new Font("Consolas", 8.5f);
+                txtPendienteServer.SetBounds(15, 143, 430, 150);
+                Controls.Add(txtPendienteServer);
+
+                lblPendienteCliente = new Label();
+                lblPendienteCliente.Text = "Pendientes CLIENTE → SERVIDOR (sin publicar)";
+                lblPendienteCliente.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+                lblPendienteCliente.ForeColor = Color.FromArgb(255, 200, 90);
+                lblPendienteCliente.SetBounds(455, 120, 430, 20);
+                Controls.Add(lblPendienteCliente);
+
+                txtPendienteCliente = new RichTextBox();
+                txtPendienteCliente.ReadOnly = true;
+                txtPendienteCliente.BackColor = Color.FromArgb(10, 12, 16);
+                txtPendienteCliente.ForeColor = Color.FromArgb(255, 220, 120);
+                txtPendienteCliente.Font = new Font("Consolas", 8.5f);
+                txtPendienteCliente.SetBounds(455, 143, 430, 150);
+                Controls.Add(txtPendienteCliente);
+
+                lblStatus = new Label();
+                lblStatus.Text = "Esperando clientes...";
+                lblStatus.ForeColor = Color.FromArgb(120, 220, 140);
+                lblStatus.SetBounds(15, 300, 700, 20);
+                Controls.Add(lblStatus);
+
+                lblLuzConn = MakeLuz("Conexión", 15, 325, 100);
+                Controls.Add(lblLuzConn);
+                lblLuzSync = MakeLuz("Sincronizando", 130, 325, 120);
+                Controls.Add(lblLuzSync);
+                lblLuzPend = MakeLuz("Pendientes", 270, 325, 120);
+                Controls.Add(lblLuzPend);
+
+                log = new RichTextBox();
+                log.ReadOnly = true;
+                log.ScrollBars = RichTextBoxScrollBars.Vertical;
+                log.BackColor = Color.FromArgb(8, 10, 14);
+                log.ForeColor = Color.FromArgb(200, 210, 220);
+                log.Font = new Font("Consolas", 8.5f);
+                log.SetBounds(15, 350, 900, 250);
+                log.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+                Controls.Add(log);
+
+                progress = new ProgressBar();
+                progress.SetBounds(15, 344, 400, 10);
+                progress.Visible = false;
+                Controls.Add(progress);
+
+                SetupTray();
+                FormClosing += delegate(object s, FormClosingEventArgs e)
+                {
+                    SaveConfig();
+                    if (!reallyExit && e.CloseReason == CloseReason.UserClosing)
+                    {
+                        e.Cancel = true;
+                        HideToTray();
+                    }
+                    else
+                    {
+                        if (tray != null) tray.Visible = false;
+                    }
+                };
+            }
+
+            void SetupTray()
+            {
+                tray = new NotifyIcon();
+                tray.Icon = Sys.MakeTrayIcon();
+                tray.Text = "P2PSync - Servidor";
+                tray.Visible = true;
+                ContextMenuStrip menu = new ContextMenuStrip();
+                menu.Items.Add("Abrir ventana", null, delegate { Show(); WindowState = FormWindowState.Normal; Activate(); });
+                menu.Items.Add("Salir", null, delegate { reallyExit = true; watching = false; Close(); });
+                tray.ContextMenuStrip = menu;
+                tray.DoubleClick += delegate { Show(); WindowState = FormWindowState.Normal; Activate(); };
+            }
+
+            void HideToTray()
+            {
+                Hide();
                 try
                 {
-                    udp = new UdpClient(Cfg.UdpPort);
-                    udp.EnableBroadcast = true;
+                    tray.BalloonTipTitle = "P2PSync Servidor";
+                    tray.BalloonTipText = "Sigue funcionando en segundo plano.";
+                    tray.BalloonTipIcon = ToolTipIcon.Info;
+                    tray.Visible = true;
+                    tray.ShowBalloonTip(3000);
                 }
-                catch (Exception ex)
-                {
-                    Log("[AVISO] No se pudo escuchar el descubrimiento UDP " + Cfg.UdpPort + ": " + ex.Message);
-                    return;
-                }
-                IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
-                while (true)
+                catch { }
+            }
+
+            void StartServer()
+            {
+                Thread t = new Thread(delegate()
                 {
                     try
                     {
-                        byte[] data = udp.Receive(ref remote);
-                        string msg = Encoding.UTF8.GetString(data);
-                        if (msg.Trim() == "P2P-DISCOVER")
+                        TcpListener listener = new TcpListener(IPAddress.Any, Cfg.Port);
+                        listener.Start();
+                        SetStatus("Servidor escuchando en puerto " + Cfg.Port + "...");
+                        Log("Servidor iniciado en puerto " + Cfg.Port);
+                        while (reallyExit == false)
                         {
-                            byte[] resp = Encoding.UTF8.GetBytes("P2P-SERVER|" + Environment.MachineName + "|" + Sys.LocalIp() + "|" + Cfg.Port);
-                            udp.Send(resp, resp.Length, remote);
+                            try
+                            {
+                                TcpClient client = listener.AcceptTcpClient();
+                                Thread ct = new Thread(delegate() { AtenderCliente(client); });
+                                ct.IsBackground = true;
+                                ct.Start();
+                            }
+                            catch { break; }
                         }
+                        listener.Stop();
                     }
-                    catch { }
-                }
-            });
-            udpThread.IsBackground = true;
-            udpThread.Start();
-        }
-
-        void Log(string msg)
-        {
-            Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
-        }
-
-        void LogFile(string linea)
-        {
-            try
-            {
-                if (logFiles.IsHandleCreated)
-                    logFiles.Invoke((MethodInvoker)delegate
+                    catch (Exception ex)
                     {
-                        logFiles.AppendText(linea + "\r\n");
-                        if (logFiles.Lines.Length > 1000) logFiles.Clear();
-                        logFiles.SelectionStart = logFiles.TextLength;
-                        logFiles.ScrollToCaret();
-                    });
+                        SetStatus("Error servidor: " + ex.Message);
+                        Log("Error servidor: " + ex.Message);
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
             }
-            catch { }
-        }
 
-        void HandleClient(TcpClient tcp)
-        {
-            string remote = "?";
-            try { remote = tcp.Client.RemoteEndPoint.ToString(); } catch { }
-            Log("Conexión entrante de " + remote);
-            try
+            void AtenderCliente(TcpClient client)
             {
-                using (Conn c = new Conn(tcp))
+                Conn c = new Conn(client);
+                try
                 {
-                    string auth = c.ReadLine();
-                    if (auth != "AUTH " + Cfg.Code)
+                    c.WriteLine("AUTH " + Cfg.Code);
+                    string resp = c.ReadLine();
+                    if (resp == null || !resp.StartsWith("OK"))
                     {
                         c.WriteLine("DENIED");
-                        Log("  RECHAZADO: clave incorrecta.");
+                        c.Dispose();
                         return;
                     }
                     c.WriteLine("OK|share=" + Cfg.ShareName + "|host=" + Environment.MachineName);
-                    Log("  Autenticado. Clave correcta.");
-                    s_clienteVisto = true;
+                    Log("Cliente autenticado");
                     SetLuz("cliente", Color.FromArgb(120, 220, 140));
+                    s_clienteVisto = true;
 
-                    while (true)
+                    while (reallyExit == false)
                     {
                         string cmd = c.ReadLine();
                         if (cmd == null || cmd == "BYE") break;
@@ -720,182 +556,463 @@ namespace P2P
                         else if (cmd.StartsWith("MANIFEST "))
                         {
                             SetLuz("sync", Color.FromArgb(120, 220, 140));
-                            DoManifest(c, cmd.Substring(9));
+                            EnviarManifest(c, cmd.Substring(9));
                             SetLuz("sync", Color.FromArgb(90, 90, 90));
                         }
-                        else if (cmd.StartsWith("PUSH "))
+                        else if (cmd.StartsWith("GET|"))
                         {
-                            SetLuz("sync", Color.FromArgb(120, 220, 140));
-                            DoPush(c, cmd.Substring(5));
-                            SetLuz("sync", Color.FromArgb(90, 90, 90));
-                        }
-                        else if (cmd.StartsWith("PULL "))
-                        {
-                            SetLuz("sync", Color.FromArgb(120, 220, 140));
-                            DoPull(c, cmd.Substring(5));
-                            SetLuz("sync", Color.FromArgb(90, 90, 90));
-                        }
-                        else if (cmd.StartsWith("PENDING "))
-                        {
-                            int nPend = 0;
-                            int.TryParse(cmd.Substring(8), out nPend);
-                            if (nPend > 0)
+                            string rel = cmd.Substring(4);
+                            string full = Util.SafeJoin(Cfg.Folder, rel);
+                            if (File.Exists(full))
                             {
-                                Log("  CLI tiene cambios pendientes: " + nPend);
-                                SetLuz("pend", Color.FromArgb(255, 200, 90));
+                                FileEntry fe = new FileEntry { Rel = rel, Size = new FileInfo(full).Length, Hash = P2P.Util.Sha256File(full) };
+                                c.WriteLine("F|" + fe.ToLine());
+                                using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                                {
+                                    long left = fs.Length;
+                                    while (left > 0)
+                                    {
+                                        int chunk = (int)Math.Min(buf.Length, left);
+                                        int n = fs.Read(buf, 0, chunk);
+                                        if (n <= 0) break;
+                                        c.WriteBytes(buf, n);
+                                        left -= n;
+                                    }
+                                }
+                                c.Flush();
+                                c.ReadLine();
+                            }
+                            else c.WriteLine("ERR|no existe");
+                        }
+                        else if (cmd.StartsWith("F|"))
+                        {
+                            string rel = cmd.Substring(2);
+                            FileEntry e = FileEntry.FromLine(rel);
+                            string dest = Util.SafeJoin(Cfg.Folder, rel);
+                            string padre = Path.GetDirectoryName(dest);
+                            if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
+                            string tmp = dest + ".part-" + Guid.NewGuid().ToString("N");
+                            using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                            {
+                                long left = e.Size;
+                                while (left > 0)
+                                {
+                                    int chunk = (int)Math.Min(buf.Length, left);
+                                    c.ReadExact(buf, chunk);
+                                    fs.Write(buf, 0, chunk);
+                                    left -= chunk;
+                                }
+                            }
+                            if (P2P.Util.Sha256File(tmp) == e.Hash)
+                            {
+                                if (File.Exists(dest)) File.Delete(dest);
+                                File.Move(tmp, dest);
+                                c.WriteLine("OK");
+                                Log("Recibido: " + rel);
                             }
                             else
                             {
-                                Log("  CLI sin cambios pendientes.");
-                                SetLuz("pend", Color.FromArgb(90, 90, 90));
+                                File.Delete(tmp);
+                                c.WriteLine("FAIL|" + rel + "|hash");
+                                Log("Hash inválido: " + rel);
                             }
                         }
-                        else if (cmd.StartsWith("DEL "))
+                        else if (cmd.StartsWith("DEL|"))
                         {
-                            DoDelete(c, cmd.Substring(4));
+                            string rel = cmd.Substring(4);
+                            string full = Util.SafeJoin(Cfg.Folder, rel);
+                            if (File.Exists(full)) File.Delete(full);
+                            c.WriteLine("OK");
+                            Log("Eliminado en servidor: " + rel);
                         }
-                        else
-                        {
-                            c.WriteLine("ERR|Comando desconocido");
-                        }
                     }
                 }
-            }
-            catch (System.IO.IOException)
-            {
-                // El cliente cerró la conexión: es normal, no es un error
-                Log("  Cliente desconectado.");
-            }
-            catch (Exception ex)
-            {
-                Log("  Error con " + remote + ": " + ex.Message);
-            }
-            Log("Desconectado: " + remote);
-            // La luz de cliente queda encendida: el cli abre conexion solo
-            // durante cada sincronizacion; apagarla aqui la ocultaba casi siempre.
-        }
-
-        void DoManifest(Conn c, string relPath)
-        {
-            string dir = Util.SafeJoin(Cfg.Folder, relPath);
-            Util.WalkStream(dir, delegate(FileEntry e) { c.WriteLine("M|" + e.ToLine()); });
-            c.WriteLine("END");
-        }
-
-        void DoPush(Conn c, string relDest)
-        {
-            string dest = Util.SafeJoin(Cfg.Folder, relDest);
-            try { Directory.CreateDirectory(dest); }
-            catch (Exception ex)
-            {
-                c.WriteLine("ERR|No se puede crear la carpeta en el servidor: " + ex.Message);
-                Log("  Push rechazado: " + ex.Message);
-                return;
-            }
-            if (!Util.CanWrite(dest))
-            {
-                c.WriteLine("ERR|La carpeta del servidor es de SOLO LECTURA. En la PC servidor: clic derecho en la carpeta - Propiedades - desmarcar 'Solo lectura' - Aplicar. O compartir otra carpeta.");
-                Log("  Push rechazado: carpeta de SOLO LECTURA.");
-                return;
-            }
-            c.WriteLine("READY");
-
-            int recibidos = 0;
-            long bytes = 0;
-            byte[] buf = new byte[81920];
-            while (true)
-            {
-                string line = c.ReadLine();
-                if (line == "DONE") break;
-                if (!line.StartsWith("F|")) { c.WriteLine("ERR|Cabecera inválida"); return; }
-                FileEntry e = FileEntry.FromLine(line.Substring(2));
-                if (e == null) { c.WriteLine("ERR|Entrada inválida"); return; }
-                string full = Util.SafeJoin(dest, e.Rel);
-                string parent = Path.GetDirectoryName(full);
-                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-
-                // Recibir los datos fuera del bloqueo (puede tardar por la red)
-                string tmp = full + ".part-" + Guid.NewGuid().ToString("N");
-                using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                catch (System.IO.IOException) { Log("Cliente desconectado."); }
+                catch (Exception ex) { Log("Error cliente: " + ex.Message); }
+                finally
                 {
-                    long left = e.Size;
-                    while (left > 0)
-                    {
-                        int chunk = (int)Math.Min(buf.Length, left);
-                        c.ReadExact(buf, chunk);
-                        fs.Write(buf, 0, chunk);
-                        left -= chunk;
-                    }
+                    try { c.Dispose(); } catch { }
+                    SetLuz("cliente", Color.FromArgb(90, 90, 90));
                 }
-
-                // Verificar y reemplazar con bloqueo (varias PCs a la vez)
-                bool ok = false;
-                lock (FileLock)
-                {
-                    if (Util.Sha256File(tmp) == e.Hash)
-                    {
-                        if (File.Exists(full) && Util.Sha256File(full) != e.Hash)
-                        {
-                            string bak = full + ".server-old-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                            File.Move(full, bak);
-                            Log("  Versión del servidor conservada como: " + Path.GetFileName(bak));
-                        }
-                        if (File.Exists(full)) File.Delete(full);
-                        File.Move(tmp, full);
-                        ok = true;
-                    }
-                    else
-                    {
-                        File.Delete(tmp);
-                    }
-                }
-                if (!ok)
-                {
-                    c.WriteLine("FAIL|" + e.Rel + "|hash");
-                    Log("  FALLÓ verificación: " + e.Rel);
-                    continue;
-                }
-                c.WriteLine("OK|" + e.Rel);
-                LogFile("↓ Recibe: " + e.Rel + " (" + Util.Human(e.Size) + ")");
-                recibidos++;
-                bytes += e.Size;
             }
-            Log("Push: " + recibidos + " archivos, " + Util.Human(bytes) + " -> " + relDest);
-        }
 
-        void DoPull(Conn c, string relSrc)
-        {
-            string src = Util.SafeJoin(Cfg.Folder, relSrc);
-            System.Collections.Generic.List<FileEntry> list = Util.BuildManifest(src);
-            foreach (FileEntry e in list) c.WriteLine("M|" + e.ToLine());
-            c.WriteLine("END");
-            c.ReadLine(); // SYNC
-            byte[] buf = new byte[81920];
-            int enviados = 0;
-            long bytes = 0;
-            foreach (FileEntry e in list)
+            void EnviarManifest(Conn c, string relPath)
             {
-                string line = c.ReadLine();
-                if (line == "DONE") break;
-                if (line == null || !line.StartsWith("GET|")) continue;
-                string reqRel = line.Substring(4);
-                string full = Util.SafeJoin(src, reqRel);
-                FileEntry fe = new FileEntry();
-                fe.Rel = reqRel;
-                FileStream fs = null;
-                lock (FileLock)
+                string key = relPath ?? "";
+                List<FileEntry> entries = null;
+                bool desdeCache = false;
+                lock (s_manifestLock)
+                {
+                    ManifestCache hit;
+                    if (s_manifestCache.TryGetValue(key, out hit) && (DateTime.Now - hit.When).TotalSeconds < s_manifestTtlSeg)
+                    {
+                        entries = hit.Entries;
+                        desdeCache = true;
+                    }
+                }
+                if (entries == null)
+                {
+                    entries = new List<FileEntry>();
+                    string dir = Util.SafeJoin(Cfg.Folder, relPath);
+                    int[] contador = new int[1];
+                    DateTime inicio = DateTime.Now;
+                    Util.WalkStream(dir, delegate(FileEntry e)
+                    {
+                        entries.Add(e);
+                        contador[0]++;
+                        if (contador[0] % 2000 == 0)
+                            Log("  Manifest: " + contador[0] + " archivos (" + ((int)(DateTime.Now - inicio).TotalSeconds) + " s)...");
+                    });
+                    lock (s_manifestLock)
+                        s_manifestCache[key] = new ManifestCache { Entries = entries, When = DateTime.Now };
+                    Log("  Manifest construido: " + entries.Count + " archivos en " + ((int)(DateTime.Now - inicio).TotalSeconds) + " s");
+                }
+                if (desdeCache) Log("  Manifest desde cache: " + entries.Count + " archivos");
+                foreach (FileEntry e in entries) c.WriteLine("M|" + e.ToLine());
+                c.WriteLine("END");
+            }
+
+            void InvalidarCacheManifest()
+            {
+                lock (s_manifestLock) s_manifestCache.Clear();
+            }
+
+            void Publicar()
+            {
+                if (busy) return;
+                SaveConfig();
+                string serverFolder = Cfg.Folder;
+                if (!Directory.Exists(serverFolder)) { Msg("La carpeta del servidor no existe.\n" + serverFolder, MessageBoxIcon.Warning); return; }
+
+                SetBusy(true);
+                SetStatus("Publicando cambios del servidor al cliente...");
+                Thread t = new Thread(delegate()
                 {
                     try
                     {
-                        fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        fe.Size = fs.Length;
-                        fe.Hash = Util.Sha256File(full);
+                        List<FileEntry> pendientes = CalcularPendientesServer(serverFolder);
+                        D("Publicar (servidor→cliente): pendientes = " + pendientes.Count);
+                        if (pendientes.Count == 0)
+                        {
+                            SetStatus("No hay cambios pendientes para publicar.");
+                            Msg("No hay cambios pendientes para publicar.", MessageBoxIcon.Information);
+                            return;
+                        }
+
+                        using (Conn c = ConectarCliente())
+                        {
+                            foreach (FileEntry e in pendientes)
+                            {
+                                EnviarArchivoServidor(c, e, serverFolder);
+                            }
+                            c.WriteLine("BYE");
+                        }
+                        GuardarEstadoServidor(publicar: true, local: serverFolder);
+                        ActualizarPantallas(serverFolder);
+                        SetStatus("Publicado: " + pendientes.Count + " archivo(s)");
+                        Msg("Publicado: " + pendientes.Count + " archivo(s) al cliente.", MessageBoxIcon.Information);
                     }
-                    catch { fs = null; }
+                    catch (Exception ex)
+                    {
+                        SetStatus("Error al publicar: " + ex.Message);
+                        Msg("Error al publicar:\n" + ex.Message, MessageBoxIcon.Error);
+                    }
+                    finally { SetBusy(false); }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            void Sincronizar()
+            {
+                if (busy) return;
+                SaveConfig();
+                string serverFolder = Cfg.Folder;
+                if (!Directory.Exists(serverFolder)) { Msg("La carpeta del servidor no existe.\n" + serverFolder, MessageBoxIcon.Warning); return; }
+
+                SetBusy(true);
+                SetStatus("Sincronizando desde cliente...");
+                Thread t = new Thread(delegate()
+                {
+                    try
+                    {
+                        using (Conn c = ConectarCliente())
+                        {
+                            c.WriteLine("MANIFEST ");
+                            Dictionary<string, FileEntry> cliente = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+                            string linea = c.ReadLine();
+                            while (linea != null && linea != "END")
+                            {
+                                if (linea.StartsWith("M|"))
+                                {
+                                    FileEntry e = FileEntry.FromLine(linea.Substring(2));
+                                    if (e != null) cliente[e.Rel] = e;
+                                }
+                                linea = c.ReadLine();
+                            }
+
+                            Dictionary<string, string> estadoServidor = CargarEstadoServidor(serverFolder);
+                            List<FileEntry> paraBajar = new List<FileEntry>();
+                            foreach (var kv in cliente)
+                            {
+                                string rel = kv.Key;
+                                FileEntry fe = kv.Value;
+                                string hashServidor;
+                                if (!estadoServidor.TryGetValue(rel, out hashServidor) || hashServidor != fe.Hash)
+                                {
+                                    paraBajar.Add(fe);
+                                }
+                            }
+
+                            foreach (var kv in estadoServidor)
+                            {
+                                string rel = kv.Key;
+                                if (!cliente.ContainsKey(rel))
+                                {
+                                    string full = Path.Combine(serverFolder, rel);
+                                    if (File.Exists(full)) File.Delete(full);
+                                    estadoServidor.Remove(rel);
+                                }
+                            }
+
+                            int bajados = 0;
+                            foreach (FileEntry fe in paraBajar)
+                            {
+                                string full = Path.Combine(serverFolder, fe.Rel);
+                                string padre = Path.GetDirectoryName(full);
+                                if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
+
+                                bool sobrescribir = true;
+                                string hashPublicado;
+                                if (File.Exists(full) && estadoServidor.TryGetValue(fe.Rel, out hashPublicado))
+                                {
+                                    string hashActual = P2P.Util.Sha256File(full);
+                                    if (hashActual != hashPublicado)
+                                    {
+                                        DateTime fechaLocal = File.GetLastWriteTimeUtc(full);
+                                        DateTime fechaCliente = DateTime.UtcNow;
+                                        if (fechaLocal > fechaCliente) sobrescribir = false;
+                                    }
+                                }
+
+                                if (sobrescribir)
+                                {
+                                    c.WriteLine("GET|" + fe.Rel);
+                                    string resp = c.ReadLine();
+                                    if (resp == null || !resp.StartsWith("F|")) continue;
+                                    FileEntry fe2 = FileEntry.FromLine(resp.Substring(2));
+                                    string tmp = full + ".part-" + Guid.NewGuid().ToString("N");
+                                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                                    {
+                                        long left = fe2.Size;
+                                        while (left > 0)
+                                        {
+                                            int chunk = (int)Math.Min(buf.Length, left);
+                                            c.ReadExact(buf, chunk);
+                                            fs.Write(buf, 0, chunk);
+                                            left -= chunk;
+                                        }
+                                    }
+                                    if (P2P.Util.Sha256File(tmp) == fe2.Hash)
+                                    {
+                                        if (File.Exists(full)) File.Delete(full);
+                                        File.Move(tmp, full);
+                                        bajados++;
+                                    }
+                                    else File.Delete(tmp);
+                                }
+                                c.WriteLine("OK");
+                            }
+                            c.WriteLine("BYE");
+                        }
+
+                        GuardarEstadoServidor(publicar: false, local: serverFolder);
+                        ActualizarPantallas(serverFolder);
+                        SetStatus("Sincronizado desde el cliente");
+                        Msg("Sincronizado: cambios traídos del cliente.", MessageBoxIcon.Information);
+                    }
+                    catch (Exception ex)
+                    {
+                        SetStatus("Error al sincronizar: " + ex.Message);
+                        Msg("Error al sincronizar:\n" + ex.Message, MessageBoxIcon.Error);
+                    }
+                    finally { SetBusy(false); }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            void FusionarAutomatico()
+            {
+                if (busy) return;
+                SetBusy(true);
+                Thread t = new Thread(delegate()
+                {
+                    try
+                    {
+                        string serverFolder = Cfg.Folder;
+                        if (!Directory.Exists(serverFolder)) return;
+
+                        List<FileEntry> pendientesServer = CalcularPendientesServer(serverFolder);
+                        D("Fusión servidor: pendientes = " + pendientesServer.Count);
+
+                        if (pendientesServer.Count > 0)
+                        {
+                            using (Conn c = ConectarCliente())
+                            {
+                                foreach (FileEntry e in pendientesServer)
+                                {
+                                    EnviarArchivoServidor(c, e, serverFolder);
+                                }
+                                c.WriteLine("BYE");
+                            }
+                            GuardarEstadoServidor(publicar: true, local: serverFolder);
+                        }
+
+                        using (Conn c = ConectarCliente())
+                        {
+                            c.WriteLine("MANIFEST ");
+                            Dictionary<string, FileEntry> cliente = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+                            string linea = c.ReadLine();
+                            while (linea != null && linea != "END")
+                            {
+                                if (linea.StartsWith("M|"))
+                                {
+                                    FileEntry e = FileEntry.FromLine(linea.Substring(2));
+                                    if (e != null) cliente[e.Rel] = e;
+                                }
+                                linea = c.ReadLine();
+                            }
+
+                            Dictionary<string, string> estadoServidor = CargarEstadoServidor(serverFolder);
+                            List<FileEntry> paraBajar = new List<FileEntry>();
+                            foreach (var kv in cliente)
+                            {
+                                string rel = kv.Key;
+                                FileEntry fe = kv.Value;
+                                string hashServidor;
+                                if (!estadoServidor.TryGetValue(rel, out hashServidor) || hashServidor != fe.Hash)
+                                {
+                                    paraBajar.Add(fe);
+                                }
+                            }
+
+                            foreach (var kv in estadoServidor)
+                            {
+                                string rel = kv.Key;
+                                if (!cliente.ContainsKey(rel))
+                                {
+                                    string full = Path.Combine(serverFolder, rel);
+                                    if (File.Exists(full)) File.Delete(full);
+                                    estadoServidor.Remove(rel);
+                                }
+                            }
+
+                            foreach (FileEntry fe in paraBajar)
+                            {
+                                string full = Path.Combine(serverFolder, fe.Rel);
+                                string padre = Path.GetDirectoryName(full);
+                                if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
+
+                                bool sobrescribir = true;
+                                string hashPublicado;
+                                if (File.Exists(full) && estadoServidor.TryGetValue(fe.Rel, out hashPublicado))
+                                {
+                                    string hashActual = P2P.Util.Sha256File(full);
+                                    if (hashActual != hashPublicado)
+                                    {
+                                        DateTime fechaLocal = File.GetLastWriteTimeUtc(full);
+                                        DateTime fechaCliente = DateTime.UtcNow;
+                                        if (fechaLocal > fechaCliente) sobrescribir = false;
+                                    }
+                                }
+
+                                if (sobrescribir)
+                                {
+                                    c.WriteLine("GET|" + fe.Rel);
+                                    string resp = c.ReadLine();
+                                    if (resp == null || !resp.StartsWith("F|")) continue;
+                                    FileEntry fe2 = FileEntry.FromLine(resp.Substring(2));
+                                    string tmp = full + ".part-" + Guid.NewGuid().ToString("N");
+                                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                                    {
+                                        long left = fe2.Size;
+                                        while (left > 0)
+                                        {
+                                            int chunk = (int)Math.Min(buf.Length, left);
+                                            c.ReadExact(buf, chunk);
+                                            fs.Write(buf, 0, chunk);
+                                            left -= chunk;
+                                        }
+                                    }
+                                    if (P2P.Util.Sha256File(tmp) == fe2.Hash)
+                                    {
+                                        if (File.Exists(full)) File.Delete(full);
+                                        File.Move(tmp, full);
+                                    }
+                                    else File.Delete(tmp);
+                                }
+                                c.WriteLine("OK");
+                            }
+                            c.WriteLine("BYE");
+                        }
+
+                        GuardarEstadoServidor(publicar: false, local: serverFolder);
+                        ActualizarPantallas(serverFolder);
+                    }
+                    catch (Exception ex)
+                    {
+                        SetStatus("Error fusión servidor: " + ex.Message);
+                        D("Fusión servidor error: " + ex.Message);
+                    }
+                    finally { SetBusy(false); }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            Conn ConectarCliente()
+            {
+                if (string.IsNullOrEmpty(Cfg.ServerIp)) throw new Exception("Falta IP del servidor");
+                if (string.IsNullOrEmpty(Cfg.Code)) throw new Exception("Falta la clave");
+                TcpClient tcp = new TcpClient();
+                IAsyncResult ar = tcp.BeginConnect(Cfg.ServerIp, Cfg.Port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(8000))
+                {
+                    tcp.Close();
+                    throw new Exception("Tiempo de espera agotado conectando a " + Cfg.ServerIp + ":" + Cfg.Port);
                 }
-                if (fs == null) { c.WriteLine("ERR|no existe"); continue; }
-                c.WriteLine("F|" + fe.ToLine());
-                using (fs)
+                tcp.EndConnect(ar);
+                Conn c = new Conn(tcp);
+                string saludo = c.ReadLine();
+                if (saludo == null || !saludo.StartsWith("AUTH "))
+                {
+                    c.Dispose();
+                    throw new Exception("El cliente rechazó la clave");
+                }
+                string codigoCliente = saludo.Substring(5).Trim();
+                if (!string.Equals(codigoCliente, Cfg.Code.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    c.Dispose();
+                    throw new Exception("La clave no coincide con la del cliente");
+                }
+                c.WriteLine("OK");
+                string resp = c.ReadLine();
+                if (resp == null || !resp.StartsWith("OK"))
+                {
+                    c.Dispose();
+                    throw new Exception("El cliente rechazó la clave");
+                }
+                return c;
+            }
+
+            void EnviarArchivoServidor(Conn c, FileEntry e, string serverFolder)
+            {
+                string full = Path.Combine(serverFolder, e.Rel);
+                string padre = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
+                c.WriteLine("F|" + e.ToLine());
+                using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     long left = fs.Length;
                     while (left > 0)
@@ -908,24 +1025,224 @@ namespace P2P
                     }
                 }
                 c.Flush();
-                c.ReadLine(); // OK/FAIL del cliente
-                LogFile("↑ Envía: " + reqRel + " (" + Util.Human(fe.Size) + ")");
-                enviados++;
-                bytes += fe.Size;
+                string resp = c.ReadLine();
             }
-            Log("Pull: " + enviados + " archivos, " + Util.Human(bytes) + " <- " + relSrc);
-        }
 
-        void DoDelete(Conn c, string rel)
-        {
-            string full = Util.SafeJoin(Cfg.Folder, rel);
-            if (File.Exists(full))
+            List<FileEntry> CalcularPendientesServer(string serverFolder)
             {
-                File.Delete(full);
-                c.WriteLine("OK");
-                Log("  Eliminado en servidor: " + rel);
+                List<FileEntry> resultado = new List<FileEntry>();
+                if (!Directory.Exists(serverFolder)) return resultado;
+                Dictionary<string, string> estado = CargarEstadoServidor(serverFolder);
+                List<FileEntry> actual = P2P.Util.BuildManifest(serverFolder);
+                foreach (FileEntry e in actual)
+                {
+                    string hashGuardado;
+                    if (!estado.TryGetValue(e.Rel, out hashGuardado) || hashGuardado != e.Hash)
+                        resultado.Add(e);
+                }
+                foreach (var kv in estado)
+                {
+                    string full = Path.Combine(serverFolder, kv.Key);
+                    if (!File.Exists(full))
+                        resultado.Add(new FileEntry { Rel = kv.Key, Size = 0, Hash = "DELETED" });
+                }
+                return resultado;
             }
-            else c.WriteLine("ERR|no existe");
-        }
-    }
-}
+
+            Dictionary<string, string> CargarEstadoServidor(string local)
+            {
+                Dictionary<string, string> estado = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string path = Path.Combine(local, ".p2pstate");
+                if (!File.Exists(path)) return estado;
+                foreach (string linea in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    int i = linea.LastIndexOf('|');
+                    if (i <= 0) continue;
+                    estado[linea.Substring(0, i)] = linea.Substring(i + 1);
+                }
+                return estado;
+            }
+
+            void GuardarEstadoServidor(bool publicar, string local)
+            {
+                if (!Directory.Exists(local)) return;
+                List<FileEntry> actual = P2P.Util.BuildManifest(local);
+                StringBuilder sb = new StringBuilder();
+                List<string> keys = new List<string>();
+                foreach (FileEntry e in actual) keys.Add(e.Rel);
+                keys.Sort(StringComparer.OrdinalIgnoreCase);
+                foreach (string k in keys)
+                {
+                    FileEntry e = null;
+                    foreach (FileEntry ae in actual)
+                        if (ae.Rel == k) { e = ae; break; }
+                    if (e != null) sb.AppendLine(k + "|" + e.Hash);
+                }
+                File.WriteAllText(Path.Combine(local, ".p2pstate"), sb.ToString(), new UTF8Encoding(false));
+            }
+
+            void ActualizarPantallas(string serverFolder)
+            {
+                LimpiarPendiente(txtPendienteServer);
+                LimpiarPendiente(txtPendienteCliente);
+
+                var pendServ = CalcularPendientesServer(serverFolder);
+                foreach (var e in pendServ)
+                {
+                    string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
+                    AppendPendiente(txtPendienteServer, colorTxt + e.Rel, Color.FromArgb(60, 160, 60));
+                }
+
+                Thread t = new Thread(delegate()
+                {
+                    try
+                    {
+                        using (Conn c = ConectarCliente())
+                        {
+                            c.WriteLine("MANIFEST ");
+                            Dictionary<string, FileEntry> cliente = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+                            string linea = c.ReadLine();
+                            while (linea != null && linea != "END")
+                            {
+                                if (linea.StartsWith("M|"))
+                                {
+                                    FileEntry e = FileEntry.FromLine(linea.Substring(2));
+                                    if (e != null) cliente[e.Rel] = e;
+                                }
+                                linea = c.ReadLine();
+                            }
+                            Dictionary<string, string> estadoServidor = CargarEstadoServidor(Cfg.Folder);
+                            foreach (var kv in cliente)
+                            {
+                                string rel = kv.Key;
+                                FileEntry fe = kv.Value;
+                                string hashServidor;
+                                if (!estadoServidor.TryGetValue(rel, out hashServidor) || hashServidor != fe.Hash)
+                                    AppendPendiente(txtPendienteCliente, "NUEVO/MODIFICADO: " + rel, Color.FromArgb(255, 220, 120));
+                            }
+                            foreach (var kv in estadoServidor)
+                            {
+                                if (!cliente.ContainsKey(kv.Key))
+                                    AppendPendiente(txtPendienteCliente, "BORRADO en cliente: " + kv.Key, Color.FromArgb(255, 120, 120));
+                            }
+                        }
+                    }
+                    catch { }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            void ToggleModoAuto()
+            {
+                modoAuto = !modoAuto;
+                if (modoAuto)
+                {
+                    btnModoAuto.Text = "Modo Auto: ON";
+                    btnModoAuto.BackColor = Color.FromArgb(60, 160, 60);
+                    SetStatus("Modo automático: FUSIÓN activada");
+                    if (!watching) StartWatch();
+                }
+                else
+                {
+                    btnModoAuto.Text = "Modo Auto: OFF";
+                    btnModoAuto.BackColor = Color.FromArgb(120, 60, 60);
+                    SetStatus("Modo automático: DESACTIVADO");
+                    watching = false;
+                    wantWatch = false;
+                    btnPause.Text = "Pausar";
+                    pausado = false;
+                }
+            }
+
+            void StartWatch()
+            {
+                if (pausado) { SetStatus("En pausa: pulsa Reanudar."); return; }
+                if (busy) { wantWatch = true; return; }
+                watching = true;
+                btnPause.Text = "Detener automático";
+                SetStatus("Modo automático activo (fusión cada 10 s).");
+                Thread t = new Thread(delegate()
+                {
+                    while (watching)
+                    {
+                        try
+                        {
+                            if (modoAuto) FusionarAutomatico();
+                            else
+                            {
+                                try { using (Conn c = ConectarCliente()) { } SetLuz("cliente", Color.FromArgb(120, 220, 140)); }
+                                catch { SetLuz("cliente", Color.FromArgb(255, 110, 110)); }
+                            }
+                        }
+                        catch (Exception ex) { SetStatus("Error: " + ex.Message); }
+                        Thread.Sleep(10000);
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            void SaveConfig()
+            {
+                Cfg.Code = txtCode.Text.Trim();
+                Cfg.Folder = txtFolder.Text.Trim();
+                Cfg.Save(CfgPath);
+            }
+
+            void ApplyAutoStart()
+            {
+                try
+                {
+                    string exe = Application.ExecutablePath;
+                    string output;
+                    if (Cfg.AutoStart)
+                    {
+                        Sys.Run("schtasks.exe", "/create /tn \"P2PSync Server\" /tr \"\\\"" + exe + "\\\"\" /sc onlogon /rl highest /f", out output);
+                        SetStatus("Inicio automático activado.");
+                    }
+                    else
+                    {
+                        Sys.Run("schtasks.exe", "/delete /tn \"P2PSync Server\" /f", out output);
+                        SetStatus("Inicio automático desactivado.");
+                    }
+                }
+                catch { }
+            }
+
+            void MontarSilenciosoAlArranque()
+            {
+                // El servidor no monta disco, solo escucha
+            }
+
+            void SetBusy(bool b)
+            {
+                busy = b;
+                try
+                {
+                    Invoke((MethodInvoker)delegate
+                    {
+                        progress.Visible = b;
+                        btnPublicar.Enabled = !b;
+                        btnSincronizar.Enabled = !b;
+                    });
+                }
+                catch { }
+            }
+
+            void Log(string msg)
+            {
+                try
+                {
+                    Invoke((MethodInvoker)delegate
+                    {
+                        log.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + "\r\n");
+                        log.SelectionStart = log.TextLength;
+                        log.ScrollToCaret();
+                    });
+                }
+                catch { }
+            }
+        } // class ServerForm
+    } // class ServerMain
+} // namespace P2P
