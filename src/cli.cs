@@ -911,14 +911,30 @@ namespace P2P
                                 // Manejar aquí inline: procesar stream empezando por la línea actual.
                                 int total = 0; int.TryParse(resp.Substring(11), out total);
                                 int done = 0;
+                                D("El servidor envía " + total + " archivo(s)...");
+                                SetStatus("Recibiendo actualización del servidor (" + total + " archivo(s))...");
                                 string line = c.ReadLine();
                                 while (line != null && line != "PUSH_END")
                                 {
-                                    if (line.StartsWith("F|"))
+                                    if (line.StartsWith("DEL|"))
+                                    {
+                                        // El servidor borró este archivo: se borra localmente
+                                        string relDel = line.Substring(4);
+                                        try
+                                        {
+                                            string fullDel = Path.Combine(local, relDel);
+                                            if (File.Exists(fullDel)) File.Delete(fullDel);
+                                            ActualizarEstadoUnoLocal(local, relDel, null);
+                                            D("Borrado local (según servidor): " + relDel);
+                                        }
+                                        catch { }
+                                    }
+                                    else if (line.StartsWith("F|"))
                                     {
                                         FileEntry fe = FileEntry.FromLine(line.Substring(2));
                                         if (fe != null)
                                         {
+                                            D("Recibiendo (" + (done + 1) + "/" + total + "): " + fe.Rel);
                                             string full = Path.Combine(local, fe.Rel);
                                             string padre = Path.GetDirectoryName(full);
                                             if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
@@ -1001,15 +1017,35 @@ namespace P2P
                         // 2. Publicar cambios locales al servidor
                         if (pendientesLocal.Count > 0)
                         {
+                            int totalPub = pendientesLocal.Count;
+                            int iPub = 0;
                             using (Conn c = Connect())
                             {
                                 foreach (FileEntry e in pendientesLocal)
                                 {
-                                    EnviarArchivo(c, e, local);
+                                    iPub++;
+                                    SetProgress(iPub - 1, totalPub, "Fusión: enviando (" + iPub + "/" + totalPub + "): " + e.Rel);
+                                    bool ok = false;
+                                    try
+                                    {
+                                        if (e.Hash == "DELETED")
+                                        {
+                                            c.WriteLine("DEL|" + e.Rel);
+                                            string rDel = c.ReadLine();
+                                            ok = rDel != null && rDel.StartsWith("OK");
+                                            if (ok) ActualizarEstadoUnoLocal(local, e.Rel, null);
+                                        }
+                                        else
+                                        {
+                                            ok = EnviarArchivo(c, e, local);
+                                            if (ok) ActualizarEstadoUnoLocal(local, e.Rel, e.Hash);
+                                        }
+                                    }
+                                    catch { }
+                                    if (!ok) D("Fusión: el servidor NO confirmó: " + e.Rel);
                                 }
-                                c.WriteLine("BYE");
+                                try { c.WriteLine("BYE"); } catch { }
                             }
-                            GuardarEstadoLocal(publicar: true, local: local);
                         }
 
                         // 3. Traer cambios del servidor
@@ -1128,7 +1164,9 @@ namespace P2P
                 t.Start();
             }
 
-            void EnviarArchivo(Conn c, FileEntry e, string local)
+            // Envía un archivo al servidor y devuelve true solo si el servidor
+            // confirmó con OK (un FAIL o una desconexión cuentan como fallo).
+            bool EnviarArchivo(Conn c, FileEntry e, string local)
             {
                 string full = Path.Combine(local, e.Rel);
                 string padre = Path.GetDirectoryName(full);
@@ -1148,6 +1186,7 @@ namespace P2P
                 }
                 c.Flush();
                 string resp = c.ReadLine();
+                return resp != null && resp.StartsWith("OK");
             }
 
             // ---------- PUBLICAR (manual) ----------
@@ -1167,24 +1206,73 @@ namespace P2P
                     return 0;
                 }
 
-                int done = 0;
+                int done = 0, fallados = 0;
                 using (Conn c = Connect())
                 {
+                    int total = pendientes.Count;
+                    int i = 0;
                     foreach (FileEntry e in pendientes)
                     {
-                        SetProgress(done, pendientes.Count, "Publicando " + e.Rel);
-                        EnviarArchivo(c, e, local);
-                        done++;
-                        SetProgress(done, pendientes.Count, "Publicado " + e.Rel);
+                        i++;
+                        SetProgress(done, total, "Enviando (" + i + "/" + total + "): " + e.Rel);
+                        D("Publicar (" + i + "/" + total + "): " + e.Rel);
+                        bool ok = false;
+                        try
+                        {
+                            if (e.Hash == "DELETED")
+                            {
+                                // Archivo borrado localmente: se avisa al servidor
+                                c.WriteLine("DEL|" + e.Rel);
+                                string rDel = c.ReadLine();
+                                ok = rDel != null && rDel.StartsWith("OK");
+                            }
+                            else ok = EnviarArchivo(c, e, local);
+                            if (ok) { done++; ActualizarEstadoUnoLocal(local, e.Rel, e.Hash == "DELETED" ? null : e.Hash); D("Confirmado por el servidor: " + e.Rel); }
+                            else { fallados++; D("El servidor NO confirmó: " + e.Rel); }
+                        }
+                        catch { fallados++; D("Error al enviar: " + e.Rel); }
+                        SetProgress(done + fallados, total, ok ? "Publicado " + e.Rel : "Falló " + e.Rel);
                     }
-                    c.WriteLine("BYE");
+                    try { c.WriteLine("BYE"); } catch { }
                 }
-                GuardarEstadoLocal(publicar: true, local: local);
                 P2P.Util.InvalidarManifestCache(local);
                 ActualizarPantallas(local);
-                SetStatus("Publicado: " + pendientes.Count + " archivo(s)");
-                if (!silentVacio) Msg("Publicado: " + pendientes.Count + " archivo(s) al servidor.", MessageBoxIcon.Information);
+                string resumen = "Publicado: " + done + " archivo(s)" + (fallados > 0 ? " | Fallidos: " + fallados : "");
+                SetStatus(resumen);
+                D(resumen);
+                if (!silentVacio)
+                {
+                    if (fallados > 0) Msg(resumen + "\n\nLos archivos fallidos seguirán como pendientes y se reintentarán en la próxima publicación.", fallados == done ? MessageBoxIcon.Warning : MessageBoxIcon.Error);
+                    else Msg("Publicado: " + done + " archivo(s) al servidor.", MessageBoxIcon.Information);
+                }
                 return done;
+            }
+
+            // Actualiza una sola entrada en .p2pstate local (para marcar como
+            // publicado solo lo que el servidor confirmó).
+            void ActualizarEstadoUnoLocal(string local, string rel, string hash)
+            {
+                try
+                {
+                    string statePath = Path.Combine(local, ".p2pstate");
+                    Dictionary<string, string> estado = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (File.Exists(statePath))
+                    {
+                        foreach (string ln in File.ReadAllLines(statePath))
+                        {
+                            int p = ln.IndexOf('|');
+                            if (p > 0) estado[ln.Substring(0, p)] = ln.Substring(p + 1);
+                        }
+                    }
+                    if (hash == null) estado.Remove(rel);
+                    else estado[rel] = hash;
+                    StringBuilder sb = new StringBuilder();
+                    List<string> keys = new List<string>(estado.Keys);
+                    keys.Sort(StringComparer.OrdinalIgnoreCase);
+                    foreach (string k in keys) sb.AppendLine(k + "|" + estado[k]);
+                    File.WriteAllText(statePath, sb.ToString(), new UTF8Encoding(false));
+                }
+                catch { }
             }
 
             void Publicar()

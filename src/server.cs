@@ -167,6 +167,14 @@ namespace P2P
             readonly object activeClientLock = new object();
             volatile bool pushRequested = false;
             volatile bool pullRequested = false;
+            // Presencia del cliente: las sesiones son cortas (el cliente consulta
+            // cada pocos segundos y cierra). Se guarda cuándo se vio por última
+            // vez para mostrar "conectado hace Xs" en vez de parpadeo.
+            DateTime s_lastClientSeen = DateTime.MinValue;
+            string s_lastClientIp = "";
+            int s_lastClientPending = -1;
+            const int s_clienteOnlineSeg = 30;
+            System.Windows.Forms.Timer s_presenceTimer;
 
             public ServerForm(string[] args)
             {
@@ -189,6 +197,12 @@ namespace P2P
                     SetLuz("sync", Color.FromArgb(90, 90, 90));
                     // AutoStart se controla manualmente desde el checkbox.
                     StartServer();
+
+                    // Refresco de presencia del cliente cada 2 s (luz + estado).
+                    s_presenceTimer = new System.Windows.Forms.Timer();
+                    s_presenceTimer.Interval = 2000;
+                    s_presenceTimer.Tick += delegate { RefrescarPresencia(); };
+                    s_presenceTimer.Start();
                 };
             }
 
@@ -587,7 +601,11 @@ namespace P2P
                     Log("Cliente autenticado" + (remoteIp == "" ? "" : " (" + remoteIp + ")"));
                     SetLuz("cliente", Color.FromArgb(120, 220, 140));
                     s_clienteVisto = true;
-                    lock (activeClientLock) { activeClient = c; activeClientIp = remoteIp; }
+                    lock (activeClientLock)
+                    {
+                        activeClient = c; activeClientIp = remoteIp;
+                        s_lastClientSeen = DateTime.Now; s_lastClientIp = remoteIp;
+                    }
 
                     while (reallyExit == false)
                     {
@@ -599,6 +617,7 @@ namespace P2P
                             // STATUS|<pendingLocalCount>
                             string sCount = cmd.Substring(7).Trim();
                             int n; if (int.TryParse(sCount, out n)) activeClientPending = n; else activeClientPending = -1;
+                            lock (activeClientLock) { s_lastClientSeen = DateTime.Now; s_lastClientPending = activeClientPending; }
                             if (pushRequested)
                             {
                                 pushRequested = false;
@@ -656,72 +675,120 @@ namespace P2P
                         else if (cmd.StartsWith("GET|"))
                         {
                             string rel = cmd.Substring(4);
-                            string full = Util.SafeJoin(Cfg.Folder, rel);
-                            if (File.Exists(full))
+                            try
                             {
-                                FileEntry fe = new FileEntry { Rel = rel, Size = new FileInfo(full).Length, Hash = P2P.Util.Sha256File(full) };
-                                c.WriteLine("F|" + fe.ToLine());
-                                using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                                string full = Util.SafeJoin(Cfg.Folder, rel);
+                                if (File.Exists(full))
                                 {
-                                    long left = fs.Length;
-                                    while (left > 0)
+                                    FileEntry fe = new FileEntry { Rel = rel, Size = new FileInfo(full).Length, Hash = P2P.Util.Sha256File(full) };
+                                    c.WriteLine("F|" + fe.ToLine());
+                                    using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                                     {
-                                        int chunk = (int)Math.Min(buf.Length, left);
-                                        int n = fs.Read(buf, 0, chunk);
-                                        if (n <= 0) break;
-                                        c.WriteBytes(buf, n);
-                                        left -= n;
+                                        long left = fs.Length;
+                                        while (left > 0)
+                                        {
+                                            int chunk = (int)Math.Min(buf.Length, left);
+                                            int n = fs.Read(buf, 0, chunk);
+                                            if (n <= 0) break;
+                                            c.WriteBytes(buf, n);
+                                            left -= n;
+                                        }
                                     }
+                                    c.Flush();
+                                    c.ReadLine();
                                 }
-                                c.Flush();
-                                c.ReadLine();
+                                else c.WriteLine("ERR|no existe");
                             }
-                            else c.WriteLine("ERR|no existe");
+                            catch (Exception exG)
+                            {
+                                try { c.WriteLine("ERR|" + exG.Message); } catch { }
+                                Log("Error al enviar " + rel + ": " + exG.Message);
+                            }
                         }
                         else if (cmd.StartsWith("F|"))
                         {
+                            // Recepción de un archivo del cliente. Ningún error
+                            // debe matar la sesión: se responde FAIL y se sigue.
                             string rel = cmd.Substring(2);
-                            FileEntry e = FileEntry.FromLine(rel);
-                            string dest = Util.SafeJoin(Cfg.Folder, rel);
-                            string padre = Path.GetDirectoryName(dest);
-                            if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
-                            string tmp = dest + ".part-" + Guid.NewGuid().ToString("N");
-                            using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                            FileEntry e = null;
+                            string tmp = null;
+                            try
                             {
-                                long left = e.Size;
-                                while (left > 0)
+                                lock (activeClientLock) { s_lastClientSeen = DateTime.Now; }
+                                e = FileEntry.FromLine(rel);
+                                if (e == null) { c.WriteLine("FAIL|" + rel + "|entrada invalida"); continue; }
+                                rel = e.Rel;   // OJO: 'rel' trae "archivo|tamaño|hash"; el nombre real es e.Rel
+                                if (string.IsNullOrEmpty(Cfg.Folder) || !Directory.Exists(Cfg.Folder))
                                 {
-                                    int chunk = (int)Math.Min(buf.Length, left);
-                                    c.ReadExact(buf, chunk);
-                                    fs.Write(buf, 0, chunk);
-                                    left -= chunk;
+                                    // Descartar los bytes igualmente para no desincronizar el stream
+                                    DiscardExact(c, e.Size);
+                                    c.WriteLine("FAIL|" + rel + "|la carpeta del servidor no existe");
+                                    Log("Rechazado " + rel + ": la carpeta del servidor no existe (" + Cfg.Folder + ")");
+                                    continue;
+                                }
+                                SetLuz("sync", Color.FromArgb(120, 220, 140));
+                                string dest = Util.SafeJoin(Cfg.Folder, rel);
+                                string padre = Path.GetDirectoryName(dest);
+                                if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
+                                tmp = dest + ".part-" + Guid.NewGuid().ToString("N");
+                                using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                                {
+                                    long left = e.Size;
+                                    while (left > 0)
+                                    {
+                                        int chunk = (int)Math.Min(buf.Length, left);
+                                        c.ReadExact(buf, chunk);
+                                        fs.Write(buf, 0, chunk);
+                                        left -= chunk;
+                                    }
+                                }
+                                if (P2P.Util.Sha256File(tmp) == e.Hash)
+                                {
+                                    if (File.Exists(dest)) File.Delete(dest);
+                                    File.Move(tmp, dest);
+                                    tmp = null;
+                                    c.WriteLine("OK");
+                                    ActualizarEstadoUno(Cfg.Folder, rel, e.Hash);
+                                    P2P.Util.InvalidarManifestCache(Cfg.Folder);
+                                    Log("Recibido del cliente: " + rel);
+                                }
+                                else
+                                {
+                                    File.Delete(tmp);
+                                    tmp = null;
+                                    c.WriteLine("FAIL|" + rel + "|hash");
+                                    Log("Hash inválido: " + rel);
                                 }
                             }
-                            if (P2P.Util.Sha256File(tmp) == e.Hash)
+                            catch (Exception exF)
                             {
-                                if (File.Exists(dest)) File.Delete(dest);
-                                File.Move(tmp, dest);
-                                c.WriteLine("OK");
-                                ActualizarEstadoUno(Cfg.Folder, rel, e.Hash);
-                                P2P.Util.InvalidarManifestCache(Cfg.Folder);
-                                Log("Recibido: " + rel);
+                                try { if (e != null && tmp != null && File.Exists(tmp)) File.Delete(tmp); } catch { }
+                                try { if (e != null) DiscardExact(c, e.Size); } catch { }
+                                try { c.WriteLine("FAIL|" + rel + "|" + exF.Message); } catch { }
+                                Log("Error al recibir " + rel + ": " + exF.Message);
                             }
-                            else
+                            finally
                             {
-                                File.Delete(tmp);
-                                c.WriteLine("FAIL|" + rel + "|hash");
-                                Log("Hash inválido: " + rel);
+                                try { SetLuz("sync", Color.FromArgb(90, 90, 90)); } catch { }
                             }
                         }
                         else if (cmd.StartsWith("DEL|"))
                         {
                             string rel = cmd.Substring(4);
-                            string full = Util.SafeJoin(Cfg.Folder, rel);
-                            if (File.Exists(full)) File.Delete(full);
-                            c.WriteLine("OK");
-                            ActualizarEstadoUno(Cfg.Folder, rel, null);
-                            P2P.Util.InvalidarManifestCache(Cfg.Folder);
-                            Log("Eliminado en servidor: " + rel);
+                            try
+                            {
+                                string full = Util.SafeJoin(Cfg.Folder, rel);
+                                if (File.Exists(full)) File.Delete(full);
+                                c.WriteLine("OK");
+                                ActualizarEstadoUno(Cfg.Folder, rel, null);
+                                P2P.Util.InvalidarManifestCache(Cfg.Folder);
+                                Log("Eliminado en servidor: " + rel);
+                            }
+                            catch (Exception exD)
+                            {
+                                try { c.WriteLine("FAIL|" + rel + "|" + exD.Message); } catch { }
+                                Log("Error al eliminar " + rel + ": " + exD.Message);
+                            }
                         }
                     }
                 }
@@ -729,10 +796,11 @@ namespace P2P
                 catch (Exception ex) { Log("Error cliente: " + ex.Message); }
                 finally
                 {
-                    lock (activeClientLock) { if (activeClient == c) { activeClient = null; activeClientIp = ""; activeClientPending = -1; } }
+                    lock (activeClientLock) { if (activeClient == c) { activeClient = null; activeClientIp = ""; } }
                     try { c.Dispose(); } catch { }
-                    SetLuz("cliente", Color.FromArgb(90, 90, 90));
-                    try { Invoke((MethodInvoker)delegate { ActualizarPantallas(Cfg.Folder); }); } catch { }
+                    // La presencia se decide por "visto por última vez", no por
+                    // la sesión actual: el cliente consultará de nuevo pronto.
+                    try { Invoke((MethodInvoker)delegate { RefrescarPresencia(); ActualizarPantallas(Cfg.Folder); }); } catch { }
                 }
             }
 
@@ -792,12 +860,21 @@ namespace P2P
                     }
                     lock (activeClientLock) { c.WriteLine("PUSH_START|" + pendientes.Count); }
                     int done = 0;
+                    int totalPush = pendientes.Count;
                     foreach (FileEntry e in pendientes)
                     {
-                        SetProgress(done, pendientes.Count, "Publicando " + e.Rel);
+                        if (e.Hash == "DELETED")
+                        {
+                            // Borrado local en el servidor: se avisa al cliente
+                            c.WriteLine("DEL|" + e.Rel);
+                            Log("Enviado BORRADO al cliente: " + e.Rel);
+                            continue;
+                        }
+                        SetProgress(done, totalPush, "Enviando (" + (done + 1) + "/" + totalPush + "): " + e.Rel);
+                        Log("Enviando al cliente (" + (done + 1) + "/" + totalPush + "): " + e.Rel);
                         EnviarArchivoServidor(c, e, serverFolder);
                         done++;
-                        SetProgress(done, pendientes.Count, "Publicado " + e.Rel);
+                        SetProgress(done, totalPush, "Enviado " + e.Rel);
                     }
                     lock (activeClientLock) { c.WriteLine("PUSH_END"); }
                     GuardarEstadoServidor(publicar: true, local: serverFolder);
@@ -1081,6 +1158,19 @@ namespace P2P
                 return estado;
             }
 
+            // Descarta N bytes del stream (se usa cuando se rechaza un archivo
+            // para no desincronizar el protocolo).
+            void DiscardExact(Conn c, long n)
+            {
+                long left = n;
+                while (left > 0)
+                {
+                    int chunk = (int)Math.Min(buf.Length, left);
+                    c.ReadExact(buf, chunk);
+                    left -= chunk;
+                }
+            }
+
             // Actualiza una sola entrada en .p2pstate (se usa cuando el cliente
             // sube un archivo, para no recalcular/reescribir todo el estado).
             // hash=null quita la entrada (archivo eliminado).
@@ -1253,10 +1343,35 @@ namespace P2P
                 SaveConfig();
                 P2P.Util.InvalidarManifestCache(Cfg.Folder);
                 ActualizarPantallas(Cfg.Folder);
-                lock (activeClientLock)
+                RefrescarPresencia();
+            }
+
+            // Luz y estado según "visto por última vez": como el cliente abre
+            // sesiones cortas, se considera conectado si consultó en los últimos
+            // s_clienteOnlineSeg segundos.
+            void RefrescarPresencia()
+            {
+                try
                 {
-                    SetStatus(activeClient != null ? "Cliente conectado (" + activeClientIp + ") - pendientes reportadas: " + (activeClientPending < 0 ? "?" : activeClientPending.ToString()) : "Esperando cliente...");
+                    DateTime seen; string ip; int pend;
+                    lock (activeClientLock) { seen = s_lastClientSeen; ip = s_lastClientIp; pend = s_lastClientPending; }
+                    bool online = seen != DateTime.MinValue && (DateTime.Now - seen).TotalSeconds < s_clienteOnlineSeg;
+                    if (online)
+                    {
+                        SetLuz("cliente", Color.FromArgb(120, 220, 140));
+                        int hace = (int)(DateTime.Now - seen).TotalSeconds;
+                        SetStatus("Cliente conectado (" + ip + ") - visto hace " + hace + "s"
+                            + " - pendientes reportadas: " + (pend < 0 ? "?" : pend.ToString()));
+                    }
+                    else
+                    {
+                        SetLuz("cliente", Color.FromArgb(90, 90, 90));
+                        SetStatus(seen == DateTime.MinValue
+                            ? "Esperando cliente..."
+                            : "Cliente sin consultar desde " + seen.ToString("HH:mm:ss") + " (¿cerrado el CLI o sin red?)");
+                    }
                 }
+                catch { }
             }
 
             int s_actualizarEnCurso;

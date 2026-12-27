@@ -79,4 +79,4 @@ Esto genera `build\client\cli.exe` y `build\server\server.exe`.
 
 ## Versión
 
-**v1.4.1** — Ver el [historial de versiones](https://github.com/ElalChico/p2psync/releases) para más detalles.
+**v1.4.2** — Ver el [historial de versiones](https://github.com/ElalChico/p2psync/releases) para más detalles.
