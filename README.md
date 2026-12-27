@@ -29,7 +29,7 @@ Sincroniza carpetas entre PCs por la red local, de forma directa (TCP) y con cla
 
 - El **servidor** define **qué se comparte** (carpeta raíz y carpetas incluidas) y a qué cliente se le entrega lo publicado.
 - El **cliente** define su **carpeta local** de trabajo.
-- La comunicación es por **sesión**: el cliente consulta al servidor cada pocos segundos; en cada consulta el servidor puede entregar lo publicado y recibir el estado de pendientes del cliente.
+- La comunicación es por **sesión**: el cliente consulta al servidor cada pocos segundos; en cada consulta el servidor puede entregar lo publicado, pedir los cambios del cliente (pull) y recibir el estado de sus pendientes.
 - Modo **manual** por defecto: nada se sube ni se baja sin que tú lo pidas. El **modo automático** fusiona los cambios de ambos lados.
 
 ## Características
@@ -79,4 +79,4 @@ Esto genera `build\client\cli.exe` y `build\server\server.exe`.
 
 ## Versión
 
-**v1.4.0** — Ver el [historial de versiones](https://github.com/ElalChico/p2psync/releases) para más detalles.
+**v1.4.1** — Ver el [historial de versiones](https://github.com/ElalChico/p2psync/releases) para más detalles.

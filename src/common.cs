@@ -375,6 +375,35 @@ namespace P2P
             return list;
         }
 
+        // ------------------------------------------------------------------
+        // Caché de manifiestos con TTL: evita recalcular hashes de toda la
+        // carpeta en cada consulta (el watcher consulta cada 10 s).
+        // ------------------------------------------------------------------
+        class ManifestCacheEnt { public List<FileEntry> Entries; public DateTime When; }
+        static Dictionary<string, ManifestCacheEnt> s_manCache = new Dictionary<string, ManifestCacheEnt>(StringComparer.OrdinalIgnoreCase);
+        static object s_manCacheLock = new object();
+
+        public static List<FileEntry> BuildManifestCached(string root, int ttlSeg)
+        {
+            if (string.IsNullOrEmpty(root)) return new List<FileEntry>();
+            lock (s_manCacheLock)
+            {
+                ManifestCacheEnt hit;
+                if (s_manCache.TryGetValue(root, out hit) && (DateTime.Now - hit.When).TotalSeconds < ttlSeg)
+                    return new List<FileEntry>(hit.Entries);
+            }
+            List<FileEntry> fresh = BuildManifest(root);
+            lock (s_manCacheLock)
+                s_manCache[root] = new ManifestCacheEnt { Entries = fresh, When = DateTime.Now };
+            return new List<FileEntry>(fresh);
+        }
+
+        public static void InvalidarManifestCache(string root)
+        {
+            if (string.IsNullOrEmpty(root)) return;
+            lock (s_manCacheLock) s_manCache.Remove(root);
+        }
+
         // Recorre una carpeta y entrega cada archivo a medida que lo procesa
         // (manifiesto en streaming: no corta la conexion en carpetas enormes)
         public static void WalkStream(string root, Action<FileEntry> onEntry)
@@ -537,8 +566,8 @@ namespace P2P
             Tcp = tcp;
             Tcp.NoDelay = true;
             Stream = tcp.GetStream();
-            Stream.ReadTimeout = 3600000; // operaciones largas: sin timeout corto
-            Stream.WriteTimeout = 3600000;
+            Stream.ReadTimeout = 120000;  // 2 min: si el otro lado no responde, da error en vez de colgarse para siempre
+            Stream.WriteTimeout = 120000;
         }
 
         public bool TryConnect(string ip, int port, int timeoutMs)

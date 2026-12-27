@@ -604,11 +604,27 @@ namespace P2P
                                 pushRequested = false;
                                 PushToClientOnSession(c);
                             }
+                            else if (pullRequested)
+                            {
+                                pullRequested = false;
+                                try { lock (activeClientLock) { c.WriteLine("PULL_REQUESTED"); } } catch { }
+                                // El cliente sube sus cambios por una conexión aparte;
+                                // aquí solo se espera el aviso final (PULL_DONE).
+                                try
+                                {
+                                    string r = c.ReadLine();
+                                    if (r != null && r.StartsWith("PULL_DONE")) Log("El cliente terminó de enviar sus cambios.");
+                                    else Log("Respuesta inesperada tras PULL_REQUESTED: " + r);
+                                }
+                                catch (Exception exPull) { Log("No se recibió confirmación del cliente: " + exPull.Message); }
+                                P2P.Util.InvalidarManifestCache(Cfg.Folder);
+                                SetStatus("Cambios del cliente recibidos.");
+                            }
                             else
                             {
                                 lock (activeClientLock) { c.WriteLine("OK|STATUS"); }
                             }
-                            try { Invoke((MethodInvoker)delegate { ActualizarPantallas(Cfg.Folder); }); } catch { }
+                            ActualizarPantallas(Cfg.Folder);   // ligero: lanza hilo de fondo
                             continue;
                         }
 
@@ -686,6 +702,8 @@ namespace P2P
                                 if (File.Exists(dest)) File.Delete(dest);
                                 File.Move(tmp, dest);
                                 c.WriteLine("OK");
+                                ActualizarEstadoUno(Cfg.Folder, rel, e.Hash);
+                                P2P.Util.InvalidarManifestCache(Cfg.Folder);
                                 Log("Recibido: " + rel);
                             }
                             else
@@ -701,6 +719,8 @@ namespace P2P
                             string full = Util.SafeJoin(Cfg.Folder, rel);
                             if (File.Exists(full)) File.Delete(full);
                             c.WriteLine("OK");
+                            ActualizarEstadoUno(Cfg.Folder, rel, null);
+                            P2P.Util.InvalidarManifestCache(Cfg.Folder);
                             Log("Eliminado en servidor: " + rel);
                         }
                     }
@@ -763,6 +783,7 @@ namespace P2P
                 {
                     string serverFolder = Cfg.Folder;
                     if (string.IsNullOrEmpty(serverFolder) || !Directory.Exists(serverFolder)) { lock (activeClientLock) { c.WriteLine("OK|STATUS"); } return; }
+                    P2P.Util.InvalidarManifestCache(serverFolder);   // datos frescos al momento de publicar
                     List<FileEntry> pendientes = CalcularPendientesServer(serverFolder);
                     if (pendientes == null || pendientes.Count == 0)
                     {
@@ -792,183 +813,47 @@ namespace P2P
 
             void Publicar()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
                 string serverFolder = Cfg.Folder;
                 if (!Directory.Exists(serverFolder)) { Msg("La carpeta del servidor no existe.\n" + serverFolder, MessageBoxIcon.Warning); return; }
+                P2P.Util.InvalidarManifestCache(serverFolder);
                 ActualizarPantallas(serverFolder);
 
+                // El cliente NO escucha conexiones: la publicación se encola y se
+                // entrega en la próxima consulta del cliente (STATUS).
+                bool hayCliente;
                 lock (activeClientLock)
                 {
-                    if (activeClient != null)
-                    {
-                        pushRequested = true;
-                        SetStatus("Publicación solicitada: se enviará en la próxima consulta del cliente...");
-                        Log("Publicación en cola (sesión activa con " + activeClientIp + ")");
-                        return;
-                    }
+                    pushRequested = true;
+                    hayCliente = activeClient != null;
                 }
-
-                SetBusy(true);
-                SetStatus("Publicando cambios del servidor al cliente...");
-                Thread t = new Thread(delegate()
-                {
-                    try
-                    {
-                        List<FileEntry> pendientes = CalcularPendientesServer(serverFolder);
-                        D("Publicar (servidor→cliente): pendientes = " + pendientes.Count);
-                        if (pendientes.Count == 0)
-                        {
-                            SetStatus("No hay cambios pendientes para publicar.");
-                            Msg("No hay cambios pendientes para publicar.", MessageBoxIcon.Information);
-                            return;
-                        }
-
-                        int done = 0;
-                        using (Conn c = ConectarCliente())
-                        {
-                            foreach (FileEntry e in pendientes)
-                            {
-                                SetProgress(done, pendientes.Count, "Publicando " + e.Rel);
-                                EnviarArchivoServidor(c, e, serverFolder);
-                                done++;
-                                SetProgress(done, pendientes.Count, "Publicado " + e.Rel);
-                            }
-                            c.WriteLine("BYE");
-                        }
-                        GuardarEstadoServidor(publicar: true, local: serverFolder);
-                        ActualizarPantallas(serverFolder);
-                        SetStatus("Publicado: " + pendientes.Count + " archivo(s)");
-                        Msg("Publicado: " + pendientes.Count + " archivo(s) al cliente.", MessageBoxIcon.Information);
-                    }
-                    catch (Exception ex)
-                    {
-                        SetStatus("Error al publicar: " + ex.Message);
-                        Msg("Error al publicar:\n" + ex.Message, MessageBoxIcon.Error);
-                    }
-                    finally { SetBusy(false); }
-                });
-                t.IsBackground = true;
-                t.Start();
+                SetStatus(hayCliente
+                    ? "Publicación solicitada: se enviará en la próxima consulta del cliente..."
+                    : "Publicación en cola: se enviará cuando el cliente consulte (el CLI debe estar abierto con modo automático).");
+                Log("Publicación en cola (servidor→cliente, carpeta raíz)");
             }
 
             void Sincronizar()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
                 string serverFolder = Cfg.Folder;
                 if (!Directory.Exists(serverFolder)) { Msg("La carpeta del servidor no existe.\n" + serverFolder, MessageBoxIcon.Warning); return; }
 
-                SetBusy(true);
-                SetStatus("Sincronizando desde cliente...");
-                Thread t = new Thread(delegate()
+                // El cliente NO escucha conexiones: la solicitud se encola y se le
+                // entrega en su próxima consulta (STATUS). El cliente sube entonces
+                // sus cambios y el servidor los recibe por la conexión normal.
+                bool hayCliente;
+                lock (activeClientLock)
                 {
-                    try
-                    {
-                        using (Conn c = ConectarCliente())
-                        {
-                            c.WriteLine("MANIFEST ");
-                            Dictionary<string, FileEntry> cliente = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
-                            string linea = c.ReadLine();
-                            while (linea != null && linea != "END")
-                            {
-                                if (linea.StartsWith("M|"))
-                                {
-                                    FileEntry e = FileEntry.FromLine(linea.Substring(2));
-                                    if (e != null) cliente[e.Rel] = e;
-                                }
-                                linea = c.ReadLine();
-                            }
-
-                            Dictionary<string, string> estadoServidor = CargarEstadoServidor(serverFolder);
-                            List<FileEntry> paraBajar = new List<FileEntry>();
-                            foreach (var kv in cliente)
-                            {
-                                string rel = kv.Key;
-                                FileEntry fe = kv.Value;
-                                string hashServidor;
-                                if (!estadoServidor.TryGetValue(rel, out hashServidor) || hashServidor != fe.Hash)
-                                {
-                                    paraBajar.Add(fe);
-                                }
-                            }
-
-                            foreach (var kv in estadoServidor)
-                            {
-                                string rel = kv.Key;
-                                if (!cliente.ContainsKey(rel))
-                                {
-                                    string full = Path.Combine(serverFolder, rel);
-                                    if (File.Exists(full)) File.Delete(full);
-                                    estadoServidor.Remove(rel);
-                                }
-                            }
-
-                            int bajados = 0;
-                            foreach (FileEntry fe in paraBajar)
-                            {
-                                string full = Path.Combine(serverFolder, fe.Rel);
-                                string padre = Path.GetDirectoryName(full);
-                                if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
-
-                                bool sobrescribir = true;
-                                string hashPublicado;
-                                if (File.Exists(full) && estadoServidor.TryGetValue(fe.Rel, out hashPublicado))
-                                {
-                                    string hashActual = P2P.Util.Sha256File(full);
-                                    if (hashActual != hashPublicado)
-                                    {
-                                        DateTime fechaLocal = File.GetLastWriteTimeUtc(full);
-                                        DateTime fechaCliente = DateTime.UtcNow;
-                                        if (fechaLocal > fechaCliente) sobrescribir = false;
-                                    }
-                                }
-
-                                if (sobrescribir)
-                                {
-                                    c.WriteLine("GET|" + fe.Rel);
-                                    string resp = c.ReadLine();
-                                    if (resp == null || !resp.StartsWith("F|")) continue;
-                                    FileEntry fe2 = FileEntry.FromLine(resp.Substring(2));
-                                    string tmp = full + ".part-" + Guid.NewGuid().ToString("N");
-                                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
-                                    {
-                                        long left = fe2.Size;
-                                        while (left > 0)
-                                        {
-                                            int chunk = (int)Math.Min(buf.Length, left);
-                                            c.ReadExact(buf, chunk);
-                                            fs.Write(buf, 0, chunk);
-                                            left -= chunk;
-                                        }
-                                    }
-                                    if (P2P.Util.Sha256File(tmp) == fe2.Hash)
-                                    {
-                                        if (File.Exists(full)) File.Delete(full);
-                                        File.Move(tmp, full);
-                                        bajados++;
-                                    }
-                                    else File.Delete(tmp);
-                                }
-                                c.WriteLine("OK");
-                            }
-                            c.WriteLine("BYE");
-                        }
-
-                        GuardarEstadoServidor(publicar: false, local: serverFolder);
-                        ActualizarPantallas(serverFolder);
-                        SetStatus("Sincronizado desde el cliente");
-                        Msg("Sincronizado: cambios traídos del cliente.", MessageBoxIcon.Information);
-                    }
-                    catch (Exception ex)
-                    {
-                        SetStatus("Error al sincronizar: " + ex.Message);
-                        Msg("Error al sincronizar:\n" + ex.Message, MessageBoxIcon.Error);
-                    }
-                    finally { SetBusy(false); }
-                });
-                t.IsBackground = true;
-                t.Start();
+                    pullRequested = true;
+                    hayCliente = activeClient != null;
+                }
+                SetStatus(hayCliente
+                    ? "Se pedirán los cambios del cliente en su próxima consulta..."
+                    : "Solicitud en cola: se pedirán los cambios al cliente cuando consulte (el CLI debe estar abierto con modo automático).");
+                Log("Solicitud de cambios del cliente en cola (cliente→servidor)");
             }
 
             void FusionarAutomatico()
@@ -1163,7 +1048,7 @@ namespace P2P
                 if (!Directory.Exists(serverFolder)) return resultado;
                 Dictionary<string, string> estado = CargarEstadoServidor(serverFolder);
                 P2P.Util.Ignore.Load(serverFolder);
-                List<FileEntry> actual = P2P.Util.BuildManifest(serverFolder);
+                List<FileEntry> actual = P2P.Util.BuildManifestCached(serverFolder, 30);
                 P2P.FolderFilter filtro = new P2P.FolderFilter();
                 filtro.Load(serverFolder);
                 actual = filtro.Apply(actual);
@@ -1194,6 +1079,25 @@ namespace P2P
                     estado[linea.Substring(0, i)] = linea.Substring(i + 1);
                 }
                 return estado;
+            }
+
+            // Actualiza una sola entrada en .p2pstate (se usa cuando el cliente
+            // sube un archivo, para no recalcular/reescribir todo el estado).
+            // hash=null quita la entrada (archivo eliminado).
+            void ActualizarEstadoUno(string local, string rel, string hash)
+            {
+                try
+                {
+                    Dictionary<string, string> estado = CargarEstadoServidor(local);
+                    if (hash == null) estado.Remove(rel);
+                    else estado[rel] = hash;
+                    StringBuilder sb = new StringBuilder();
+                    List<string> keys = new List<string>(estado.Keys);
+                    keys.Sort(StringComparer.OrdinalIgnoreCase);
+                    foreach (string k in keys) sb.AppendLine(k + "|" + estado[k]);
+                    File.WriteAllText(Path.Combine(local, ".p2pstate"), sb.ToString(), new UTF8Encoding(false));
+                }
+                catch { }
             }
 
             void GuardarEstadoServidor(bool publicar, string local)
@@ -1345,8 +1249,9 @@ namespace P2P
 
             void ConsultarCambios()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
+                P2P.Util.InvalidarManifestCache(Cfg.Folder);
                 ActualizarPantallas(Cfg.Folder);
                 lock (activeClientLock)
                 {
@@ -1354,53 +1259,38 @@ namespace P2P
                 }
             }
 
+            int s_actualizarEnCurso;
+
+            // Versión ligera: el cálculo pesado (hashes) corre en un hilo de
+            // fondo y la UI NUNCA se bloquea. Solo hay una actualización a la
+            // vez (Interlocked). Las pendientes del cliente vienen del reporte
+            // STATUS|n (el cliente no escucha conexiones: no hay dial-out).
             void ActualizarPantallas(string serverFolder)
             {
-                LimpiarPendiente(txtPendienteServer);
-                LimpiarPendiente(txtPendienteCliente);
-
-                var pendServ = CalcularPendientesServer(serverFolder);
-                foreach (var e in pendServ)
-                {
-                    string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
-                    AppendPendiente(txtPendienteServer, colorTxt + e.Rel, Color.FromArgb(60, 160, 60));
-                }
-
+                if (System.Threading.Interlocked.CompareExchange(ref s_actualizarEnCurso, 1, 0) != 0) return;
                 Thread t = new Thread(delegate()
                 {
                     try
                     {
-                        using (Conn c = ConectarCliente())
+                        var pendServ = CalcularPendientesServer(serverFolder);   // pesado: en hilo de fondo
+                        int pendCli = -1;
+                        string ipCli = "";
+                        lock (activeClientLock) { pendCli = activeClientPending; ipCli = activeClientIp; }
+
+                        LimpiarPendiente(txtPendienteServer);
+                        LimpiarPendiente(txtPendienteCliente);
+                        foreach (var e in pendServ)
                         {
-                            c.WriteLine("MANIFEST ");
-                            Dictionary<string, FileEntry> cliente = new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
-                            string linea = c.ReadLine();
-                            while (linea != null && linea != "END")
-                            {
-                                if (linea.StartsWith("M|"))
-                                {
-                                    FileEntry e = FileEntry.FromLine(linea.Substring(2));
-                                    if (e != null) cliente[e.Rel] = e;
-                                }
-                                linea = c.ReadLine();
-                            }
-                            Dictionary<string, string> estadoServidor = CargarEstadoServidor(Cfg.Folder);
-                            foreach (var kv in cliente)
-                            {
-                                string rel = kv.Key;
-                                FileEntry fe = kv.Value;
-                                string hashServidor;
-                                if (!estadoServidor.TryGetValue(rel, out hashServidor) || hashServidor != fe.Hash)
-                                    AppendPendiente(txtPendienteCliente, "NUEVO/MODIFICADO: " + rel, Color.FromArgb(255, 220, 120));
-                            }
-                            foreach (var kv in estadoServidor)
-                            {
-                                if (!cliente.ContainsKey(kv.Key))
-                                    AppendPendiente(txtPendienteCliente, "BORRADO en cliente: " + kv.Key, Color.FromArgb(255, 120, 120));
-                            }
+                            string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
+                            AppendPendiente(txtPendienteServer, colorTxt + e.Rel, Color.FromArgb(60, 160, 60));
                         }
+                        if (pendCli >= 0)
+                            AppendPendiente(txtPendienteCliente, "Pendientes reportadas por el cliente" + (ipCli != "" ? " (" + ipCli + ")" : "") + ": " + pendCli, Color.FromArgb(255, 220, 120));
+                        else
+                            AppendPendiente(txtPendienteCliente, "Cliente no conectado: sin reporte de pendientes.", Color.FromArgb(150, 150, 150));
                     }
                     catch { }
+                    finally { System.Threading.Interlocked.Exchange(ref s_actualizarEnCurso, 0); }
                 });
                 t.IsBackground = true;
                 t.Start();

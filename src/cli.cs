@@ -575,15 +575,20 @@ namespace P2P
                 if (!ar.AsyncWaitHandle.WaitOne(8000))
                 {
                     tcp.Close();
-                    throw new Exception("Tiempo de espera agotado conectando a " + Cfg.ServerIp + ":" + Cfg.Port);
+                    throw new Exception("No se pudo conectar a " + Cfg.ServerIp + ":" + Cfg.Port + " (tiempo de espera agotado). Revisa: que el servidor esté abierto, la IP sea correcta y estén en la misma red.");
                 }
                 tcp.EndConnect(ar);
                 Conn c = new Conn(tcp);
                 string saludo = c.ReadLine();
+                if (saludo != null && saludo.StartsWith("DENIED"))
+                {
+                    c.Dispose();
+                    throw new Exception("El servidor rechazó la conexión (clave incorrecta o IP no permitida).");
+                }
                 if (saludo == null || !saludo.StartsWith("AUTH "))
                 {
                     c.Dispose();
-                    throw new Exception("El servidor rechazó la clave");
+                    throw new Exception("Respuesta inesperada del servidor (¿seguro que P2PSync escucha en ese puerto/IP?).");
                 }
                 string codigoServidor = saludo.Substring(5).Trim();
                 if (!string.Equals(codigoServidor, Cfg.Code.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -593,10 +598,15 @@ namespace P2P
                 }
                 c.WriteLine("OK");
                 string resp = c.ReadLine();
+                if (resp != null && resp.StartsWith("DENIED"))
+                {
+                    c.Dispose();
+                    throw new Exception("El servidor rechazó la conexión (clave incorrecta o IP no permitida).");
+                }
                 if (resp == null || !resp.StartsWith("OK"))
                 {
                     c.Dispose();
-                    throw new Exception("El servidor rechazó la clave");
+                    throw new Exception("El servidor rechazó la conexión (clave incorrecta o IP no permitida).");
                 }
                 foreach (string part in resp.Split('|'))
                 {
@@ -608,7 +618,7 @@ namespace P2P
 
             void Conectar()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
                 SetBusy(true);
                 SetStatus("Conectando...");
@@ -732,12 +742,20 @@ namespace P2P
 
             void ConsultarCambios()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
                 string local = txtFolder.Text.Trim();
                 if (!Directory.Exists(local)) { Msg("La carpeta local no existe.\n" + local, MessageBoxIcon.Warning); return; }
-                ActualizarPantallas(local);
-                PollServerStatus(local);
+                P2P.Util.InvalidarManifestCache(local);
+                SetStatus("Consultando cambios...");
+                // TODO el trabajo de red/cálculo va en hilo de fondo: la ventana NUNCA se congela
+                Thread t = new Thread(delegate()
+                {
+                    try { PollServerStatus(local); }
+                    catch (Exception ex) { SetStatus("Error al consultar: " + ex.Message); }
+                });
+                t.IsBackground = true;
+                t.Start();
             }
 
             void AbrirDialogoFiltro()
@@ -935,6 +953,14 @@ namespace P2P
                             }
                             finally { SetBusy(false); }
                         }
+                        else if (resp != null && resp.StartsWith("PULL_REQUESTED"))
+                        {
+                            // El servidor pidió los cambios locales: se publican (subida) y se avisa que terminó
+                            SetStatus("El servidor pidió tus cambios: publicando...");
+                            int nPub = PublicarCore(local, true);
+                            try { c.WriteLine("PULL_DONE"); } catch { }
+                            SetStatus("Cambios enviados al servidor: " + nPub + " archivo(s)");
+                        }
                         else
                         {
                             // OK|STATUS o OK|NOPENDING
@@ -962,7 +988,7 @@ namespace P2P
             // ---------- FUSIÓN automática ----------
             void FusionarAutomatico(string local, string sub)
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SetBusy(true);
                 Thread t = new Thread(delegate()
                 {
@@ -1125,9 +1151,45 @@ namespace P2P
             }
 
             // ---------- PUBLICAR (manual) ----------
+            // Publica los cambios locales al servidor. Lo usa el botón Publicar
+            // y también cuando el servidor pide los cambios (PULL_REQUESTED).
+            // silentVacio=true: no muestra cuadro si no hay nada que publicar.
+            int PublicarCore(string local, bool silentVacio)
+            {
+                P2P.Util.InvalidarManifestCache(local);
+                SetStatus("Analizando archivos pendientes...");
+                List<FileEntry> pendientes = CalcularPendientesLocal(local);
+                D("Publicar: pendientes = " + pendientes.Count);
+                if (pendientes.Count == 0)
+                {
+                    SetStatus("No hay cambios pendientes para publicar.");
+                    if (!silentVacio) Msg("No hay cambios pendientes para publicar.", MessageBoxIcon.Information);
+                    return 0;
+                }
+
+                int done = 0;
+                using (Conn c = Connect())
+                {
+                    foreach (FileEntry e in pendientes)
+                    {
+                        SetProgress(done, pendientes.Count, "Publicando " + e.Rel);
+                        EnviarArchivo(c, e, local);
+                        done++;
+                        SetProgress(done, pendientes.Count, "Publicado " + e.Rel);
+                    }
+                    c.WriteLine("BYE");
+                }
+                GuardarEstadoLocal(publicar: true, local: local);
+                P2P.Util.InvalidarManifestCache(local);
+                ActualizarPantallas(local);
+                SetStatus("Publicado: " + pendientes.Count + " archivo(s)");
+                if (!silentVacio) Msg("Publicado: " + pendientes.Count + " archivo(s) al servidor.", MessageBoxIcon.Information);
+                return done;
+            }
+
             void Publicar()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
                 string local = txtFolder.Text.Trim();
                 if (!Directory.Exists(local)) { Msg("La carpeta local no existe.\n" + local, MessageBoxIcon.Warning); return; }
@@ -1136,34 +1198,7 @@ namespace P2P
                 SetStatus("Publicando cambios locales al servidor...");
                 Thread t = new Thread(delegate()
                 {
-                    try
-                    {
-                        List<FileEntry> pendientes = CalcularPendientesLocal(local);
-                        D("Publicar: pendientes = " + pendientes.Count);
-                        if (pendientes.Count == 0)
-                        {
-                            SetStatus("No hay cambios pendientes para publicar.");
-                            Msg("No hay cambios pendientes para publicar.", MessageBoxIcon.Information);
-                            return;
-                        }
-
-                        int done = 0;
-                        using (Conn c = Connect())
-                        {
-                            foreach (FileEntry e in pendientes)
-                            {
-                                SetProgress(done, pendientes.Count, "Publicando " + e.Rel);
-                                EnviarArchivo(c, e, local);
-                                done++;
-                                SetProgress(done, pendientes.Count, "Publicado " + e.Rel);
-                            }
-                            c.WriteLine("BYE");
-                        }
-                        GuardarEstadoLocal(publicar: true, local: local);
-                        ActualizarPantallas(local);
-                        SetStatus("Publicado: " + pendientes.Count + " archivo(s)");
-                        Msg("Publicado: " + pendientes.Count + " archivo(s) al servidor.", MessageBoxIcon.Information);
-                    }
+                    try { PublicarCore(local, false); }
                     catch (Exception ex)
                     {
                         SetStatus("Error al publicar: " + ex.Message);
@@ -1178,7 +1213,7 @@ namespace P2P
             // ---------- SINCRONIZAR (manual): traer del server ----------
             void Sincronizar()
             {
-                if (busy) return;
+                if (busy) { SetStatus("Otra operación en curso, espera a que termine..."); return; }
                 SaveConfig();
                 string local = txtFolder.Text.Trim();
                 if (!Directory.Exists(local)) { Msg("La carpeta local no existe.\n" + local, MessageBoxIcon.Warning); return; }
@@ -1306,7 +1341,7 @@ namespace P2P
                 if (!Directory.Exists(local)) return resultado;
                 Dictionary<string, string> estado = CargarEstadoLocal(local);
                 P2P.Util.Ignore.Load(local);
-                List<FileEntry> actual = P2P.Util.BuildManifest(local);
+                List<FileEntry> actual = P2P.Util.BuildManifestCached(local, 30);
                 P2P.FolderFilter filtro = new P2P.FolderFilter();
                 filtro.Load(local);
                 actual = filtro.Apply(actual);
