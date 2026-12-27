@@ -1,24 +1,39 @@
 @echo off
-:: Compila server.exe y cli.exe con csc (.NET Framework incluido en Windows)
+:: Compila cli.exe y server.exe con .NET 8 (dotnet build)
 setlocal
-set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-if not exist "%CSC%" set "CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe"
-if not exist "%CSC%" (
-  echo [ERROR] No se encontro csc.exe ^(.NET Framework 4^)
+cd /d "%~dp0"
+
+where dotnet >nul 2>nul
+if errorlevel 1 (
+  echo [ERROR] No se encontro .NET 8 SDK en este equipo.
+  echo.
+  echo Instalalo desde:
+  echo   https://dotnet.microsoft.com/download/dotnet/8.0
+  echo.
   pause
   exit /b 1
 )
-echo Compilando server.exe ...
-"%CSC%" /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:server.exe src\common.cs src\server.cs
+
+echo Compilando cliente (cli.exe) ...
+dotnet build client\P2PSync.csproj -c Release -o build\client
 if errorlevel 1 goto :error
-echo Compilando cli.exe ...
-"%CSC%" /nologo /target:winexe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:cli.exe src\common.cs src\cli.cs
-if errorlevel 1 goto :error
+
 echo.
-echo [ OK ] Compilado: server.exe y cli.exe
+echo Compilando servidor (server.exe) ...
+dotnet build server\P2PSync.csproj -c Release -o build\server
+if errorlevel 1 goto :error
+
+echo.
+echo [ OK ] Compilado correctamente:
+echo    build\client\cli.exe
+echo    build\server\server.exe
+echo.
 pause
 exit /b 0
+
 :error
-echo [ERROR] La compilacion fallo.
+echo.
+echo [ERROR] La compilacion fallo. Revisa los mensajes de arriba.
+echo.
 pause
 exit /b 1

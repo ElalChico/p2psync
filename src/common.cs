@@ -16,6 +16,66 @@ using System.Windows.Forms;
 
 namespace P2P
 {
+    // ----------------------------------------------------------------------
+    // Filtro de carpetas (.p2psync-filters.txt en la raíz)
+    // include=ProyectoA
+    // exclude=_Backups
+    // Si no hay archivo, se incluye todo.
+    // ----------------------------------------------------------------------
+    public class FolderFilter
+    {
+        HashSet<string> _include = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> _exclude = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool _onlyInclude = false;
+        bool _loaded = false;
+
+        public void Load(string root)
+        {
+            _include.Clear(); _exclude.Clear(); _onlyInclude = false;
+            try
+            {
+                if (string.IsNullOrEmpty(root)) return;
+                string path = Path.Combine(root, ".p2psync-filters.txt");
+                if (!File.Exists(path)) { _loaded = true; return; }
+                foreach (string raw in File.ReadAllLines(path))
+                {
+                    string line = raw.Trim();
+                    if (line == "" || line.StartsWith("//") || line.StartsWith("#")) continue;
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    string k = line.Substring(0, i).Trim().ToLower();
+                    string v = line.Substring(i + 1).Trim();
+                    if (k == "include") _include.Add(v);
+                    else if (k == "exclude") _exclude.Add(v);
+                    else if (k == "mode") _onlyInclude = v.ToLower() == "only" || v.ToLower() == "include";
+                }
+            }
+            catch { }
+            _loaded = true;
+        }
+
+        bool IsTopFolderIncluded(string rel)
+        {
+            if (string.IsNullOrEmpty(rel)) return true;
+            int i = rel.IndexOf('/');
+            string top = i > 0 ? rel.Substring(0, i) : rel;
+            top = top.Split('\\')[0];
+            if (_exclude.Contains(top)) return false;
+            if (_onlyInclude && _include.Count > 0) return _include.Contains(top);
+            return true;
+        }
+
+        public List<FileEntry> Apply(List<FileEntry> entries)
+        {
+            if (!_loaded) return entries;
+            if (_include.Count == 0 && _exclude.Count == 0) return entries;
+            List<FileEntry> outp = new List<FileEntry>();
+            foreach (FileEntry e in entries)
+                if (IsTopFolderIncluded(e.Rel)) outp.Add(e);
+            return outp;
+        }
+    }
+
     // --------------------------------------------------------------------------
     // Configuración (clave=valor) guardada junto al .exe
     // --------------------------------------------------------------------------
@@ -222,6 +282,7 @@ namespace P2P
 
         // Rutas que no se pudieron leer (permisos, archivos bloqueados, etc.)
         public static List<string> Skipped = new List<string>();
+
 
         public static List<FileEntry> BuildManifest(string root)
         {
@@ -762,29 +823,12 @@ namespace P2P
         }
 
         // Crea el acceso directo en el escritorio si no existe (con ícono)
-        public static void EnsureShortcut(string exePath, string name, string desc)
+                public static void EnsureShortcut(string exePath, string name, string desc)
         {
-            try
-            {
-                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-                string lnk = Path.Combine(desktop, name + ".lnk");
-                if (File.Exists(lnk)) return;
-                string dir = Path.GetDirectoryName(exePath);
-                string icon = Path.Combine(dir, "icono.ico");
-                if (!File.Exists(icon)) icon = exePath;
-                string ps = "$ws = New-Object -ComObject WScript.Shell; " +
-                            "$s = $ws.CreateShortcut('" + lnk.Replace("'", "''") + "'); " +
-                            "$s.TargetPath = '" + exePath.Replace("'", "''") + "'; " +
-                            "$s.WorkingDirectory = '" + dir.Replace("'", "''") + "'; " +
-                            "$s.IconLocation = '" + icon.Replace("'", "''") + "'; " +
-                            "$s.Description = '" + desc.Replace("'", "''") + "'; $s.Save()";
-                string output;
-                Run("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"", out output);
-            }
-            catch { }
+            // Desactivado. Si se desea, crear el acceso directo manualmente.
         }
 
-        // Genera el ícono de la bandeja del sistema (flechas verdes sobre fondo oscuro)
+
         public static Icon MakeTrayIcon()
         {
             try
@@ -792,21 +836,20 @@ namespace P2P
                 Bitmap bmp = new Bitmap(32, 32);
                 using (Graphics g = Graphics.FromImage(bmp))
                 {
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    g.Clear(Color.FromArgb(18, 22, 30));
-                    using (SolidBrush br = new SolidBrush(Color.FromArgb(120, 220, 140)))
-                    using (Font f = new Font("Segoe UI", 14, FontStyle.Bold))
+                    g.Clear(Color.Transparent);
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb(60, 160, 90)))
+                        g.FillEllipse(b, 2, 2, 28, 28);
+                    using (Pen p = new Pen(Color.White, 2))
                     {
-                        g.DrawString(((char)0x21C4).ToString(), f, br, 2, 6);
+                        g.DrawLine(p, 10, 16, 15, 22);
+                        g.DrawLine(p, 15, 22, 22, 10);
                     }
                 }
-                IntPtr h = bmp.GetHicon();
-                return Icon.FromHandle(h);
+                return Icon.FromHandle(bmp.GetHicon());
             }
             catch { return SystemIcons.Application; }
         }
-
-        public static string LocalIp()
+public static string LocalIp()
         {
             try
             {
