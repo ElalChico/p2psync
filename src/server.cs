@@ -482,6 +482,9 @@ namespace P2P
                 log.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
                 Controls.Add(log);
 
+                // Ajusta la ventana al área de trabajo (escala si la pantalla es pequeña)
+                UiFit.Fit(this, 940, 700, 820, 620);
+
                 SetupTray();
                 FormClosing += delegate(object s, FormClosingEventArgs e)
                 {

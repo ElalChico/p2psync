@@ -476,6 +476,9 @@ namespace P2P
                 progress.Visible = false;
                 Controls.Add(progress);
 
+                // Ajusta la ventana al área de trabajo (escala si la pantalla es pequeña)
+                UiFit.Fit(this, 940, 680, 820, 600);
+
                 SetupTray();
                 FormClosing += delegate(object s, FormClosingEventArgs e)
                 {

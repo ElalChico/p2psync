@@ -177,6 +177,86 @@ namespace P2P
         }
     }
 
+    // ----------------------------------------------------------------------
+    // Ajusta la ventana al área de trabajo de la pantalla: escala toda la
+    // interfaz si hace falta para que nada se corte en pantallas pequeñas,
+    // y la centra para que quede siempre completa y visible.
+    // ----------------------------------------------------------------------
+    public static class UiFit
+    {
+        public static void Fit(Form form, int designW, int designH, int minW, int minH)
+        {
+            if (form == null) return;
+            try
+            {
+                Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+                int availW = wa.Width - 24;   // margen para no tocar los bordes
+                int availH = wa.Height - 24;
+                if (availW < 320) availW = 320;
+                if (availH < 240) availH = 240;
+
+                float scale = Math.Min(1.0f, Math.Min((float)availW / designW, (float)availH / designH));
+
+                if (scale < 1.0f)
+                {
+                    // Guarda los anclajes y los quita temporalmente para no interfirir con el escalado
+                    List<Control> ctrls = new List<Control>();
+                    List<AnchorStyles> anchors = new List<AnchorStyles>();
+                    foreach (Control c in form.Controls)
+                    {
+                        ctrls.Add(c);
+                        anchors.Add(c.Anchor);
+                        c.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                    }
+                    // Escala posiciones, tamaños y fuentes
+                    foreach (Control c in form.Controls)
+                    {
+                        int x = (int)Math.Round(c.Left * scale);
+                        int y = (int)Math.Round(c.Top * scale);
+                        int w = (int)Math.Round(c.Width * scale);
+                        int h = (int)Math.Round(c.Height * scale);
+                        if (w < 4) w = 4;
+                        if (h < 4) h = 4;
+                        c.SetBounds(x, y, w, h);
+                        try
+                        {
+                            if (c.Font != null)
+                            {
+                                float fs = c.Font.Size * scale;
+                                if (fs < 6f) fs = 6f;
+                                c.Font = new Font(c.Font.FontFamily, fs, c.Font.Style);
+                            }
+                        }
+                        catch { }
+                    }
+                    // Restaura los anclajes originales
+                    for (int i = 0; i < ctrls.Count; i++)
+                    {
+                        try { ctrls[i].Anchor = anchors[i]; } catch { }
+                    }
+                }
+
+                int finalW = (int)Math.Round(designW * scale);
+                int finalH = (int)Math.Round(designH * scale);
+                if (finalW > availW) finalW = availW;
+                if (finalH > availH) finalH = availH;
+                if (finalW < 200) finalW = 200;
+                if (finalH < 150) finalH = 150;
+
+                form.MinimumSize = new Size(Math.Min(minW, finalW), Math.Min(minH, finalH));
+                form.Width = finalW;
+                form.Height = finalH;
+
+                // Centra dentro del área de trabajo (siempre completa y visible)
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(
+                    wa.X + Math.Max(0, (wa.Width - form.Width) / 2),
+                    wa.Y + Math.Max(0, (wa.Height - form.Height) / 2));
+            }
+            catch { }
+        }
+    }
+
     public static class Util
     {
         // Archivos internos de P2PSync que nunca se sincronizan
