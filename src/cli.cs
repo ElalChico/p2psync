@@ -716,6 +716,7 @@ namespace P2P
                         using (Conn c = Connect()) { }
                         SetStatus("Conectado al servidor ✔");
                         Msg("Conectado al servidor " + Cfg.ServerIp, MessageBoxIcon.Information);
+                        StartWatch();   // presencia: consulta cada 10 s (el server lo ve conectado)
                         DetectProjects(false);
                     }
                     catch (Exception ex)
@@ -757,6 +758,7 @@ namespace P2P
                         using (Conn c = Connect())
                         {
                             SetStatus("Conectado al servidor");
+                            StartWatch();   // presencia: consulta cada 10 s
                         }
                     }
                     catch (Exception ex)
@@ -795,6 +797,7 @@ namespace P2P
 
             void StartWatch()
             {
+                if (watching) return;   // ya hay un sondeo en marcha
                 if (pausado) { SetStatus("En pausa: pulsa Reanudar."); return; }
                 if (busy) { wantWatch = true; return; }
                 string local = txtFolder.Text.Trim();
@@ -803,7 +806,9 @@ namespace P2P
                 btnWatch.Text = "Detener automático";
                 btnWatch.Visible = true;
                 btnModoAuto.Visible = true;
-                SetStatus("Modo automático activo (consulta cada 10 s).");
+                SetStatus(modoAuto
+                    ? "Modo automático activo: FUSIÓN cada 10 s."
+                    : "Conectado al servidor: consulta cada 10 s (el server lo muestra conectado). Modo Auto OFF: no fusiona solo.");
                 Thread t = new Thread(delegate()
                 {
                     while (watching)
@@ -1151,11 +1156,16 @@ namespace P2P
                             SetBusy(true);
                             try
                             {
-                                // resp ya leído; RecibirPush espera leer más líneas (incluye F|...)
-                                // pero nuestro RecibirPush lee líneas hasta PUSH_END. El primer F| vendrá después.
-                                // Manejar aquí inline: procesar stream empezando por la línea actual.
-                                int total = 0; int.TryParse(resp.Substring(11), out total);
+                                // Proceso el stream en línea: PUSH_START|n[|bytesTotal]
+                                // (el segundo campo lo manda el server v1.5.1+; si no
+                                // viene, el progreso usa la cantidad de archivos).
+                                int total = 0;
+                                long totalBytes = 0;
+                                string[] pp = resp.Substring(11).Split('|');
+                                int.TryParse(pp[0], out total);
+                                if (pp.Length > 1) long.TryParse(pp[1], out totalBytes);
                                 int done = 0;
+                                long recBytes = 0;
                                 D("El servidor envía " + total + " archivo(s)...");
                                 SetStatus("Recibiendo actualización del servidor (" + total + " archivo(s))...");
                                 string line = c.ReadLine();
@@ -1193,6 +1203,8 @@ namespace P2P
                                                     c.ReadExact(buf, chunk);
                                                     fs.Write(buf, 0, chunk);
                                                     left -= chunk;
+                                                    // progreso real por chunk
+                                                    SetProgressBytes(recBytes + (fe.Size - left), totalBytes, done, total, "Recibiendo " + fe.Rel);
                                                 }
                                             }
                                             if (P2P.Util.Sha256File(tmp) == fe.Hash)
@@ -1201,16 +1213,17 @@ namespace P2P
                                                 File.Move(tmp, full);
                                                 c.WriteLine("OK");
                                                 done++;
-                                                SetProgress(done, total, "Recibiendo " + fe.Rel);
+                                                recBytes += fe.Size;
                                             }
                                             else { File.Delete(tmp); c.WriteLine("FAIL|" + fe.Rel + "|hash"); }
                                         }
                                     }
                                     line = c.ReadLine();
                                 }
+                                SetProgressBytes(recBytes, totalBytes > 0 ? totalBytes : recBytes, done, total, "Actualización recibida");
                                 GuardarEstadoLocal(publicar: false, local: local);
                                 ActualizarPantallas(local);
-                                SetStatus("Actualización recibida del servidor: " + done + " archivo(s)");
+                                SetStatus("Actualización recibida del servidor: " + done + " archivo(s)" + (totalBytes > 0 ? " (" + Mb(recBytes) + ")" : ""));
                             }
                             finally { SetBusy(false); }
                         }
@@ -1264,13 +1277,17 @@ namespace P2P
                         {
                             int totalPub = pendientesLocal.Count;
                             int iPub = 0;
+                            int donePub = 0;
+                            long totalPubBytes = 0;
+                            foreach (FileEntry e in pendientesLocal) if (e.Hash != "DELETED") totalPubBytes += e.Size;
+                            long sentPubBytes = 0;
                             using (Conn c = Connect())
                             {
                                 foreach (FileEntry e in pendientesLocal)
                                 {
                                     iPub++;
-                                    SetProgress(iPub - 1, totalPub, "Fusión: enviando (" + iPub + "/" + totalPub + "): " + e.Rel);
                                     bool ok = false;
+                                    long fileBytes = 0;
                                     try
                                     {
                                         if (e.Hash == "DELETED")
@@ -1278,12 +1295,16 @@ namespace P2P
                                             c.WriteLine("DEL|" + e.Rel);
                                             string rDel = c.ReadLine();
                                             ok = rDel != null && rDel.StartsWith("OK");
-                                            if (ok) ActualizarEstadoUnoLocal(local, e.Rel, null);
+                                            if (ok) { donePub++; ActualizarEstadoUnoLocal(local, e.Rel, null); }
                                         }
                                         else
                                         {
-                                            ok = EnviarArchivo(c, e, local);
-                                            if (ok) ActualizarEstadoUnoLocal(local, e.Rel, e.Hash);
+                                            FileEntry ef = e;
+                                            ok = EnviarArchivo(c, e, local, delegate(long b)
+                                            {
+                                                SetProgressBytes(sentPubBytes + b, totalPubBytes, donePub, totalPub, "Fusión: enviando " + ef.Rel);
+                                            });
+                                            if (ok) { fileBytes = e.Size; donePub++; sentPubBytes += fileBytes; ActualizarEstadoUnoLocal(local, e.Rel, e.Hash); }
                                         }
                                     }
                                     catch { }
@@ -1340,9 +1361,11 @@ namespace P2P
 
                             int doneSync = 0;
                             int totalSync = paraBajar.Count;
+                            long totalSyncBytes = 0;
+                            foreach (FileEntry fe in paraBajar) totalSyncBytes += fe.Size;
+                            long bajadosBytes = 0;
                             foreach (FileEntry fe in paraBajar)
                             {
-                                SetProgress(doneSync, totalSync, "Sincronizando " + fe.Rel);
                                 doneSync++;
                                 string full = Path.Combine(local, fe.Rel);
                                 string padre = Path.GetDirectoryName(full);
@@ -1381,12 +1404,15 @@ namespace P2P
                                             c.ReadExact(buf, chunk);
                                             fs.Write(buf, 0, chunk);
                                             left -= chunk;
+                                            // progreso real por chunk
+                                            SetProgressBytes(bajadosBytes + (fe2.Size - left), totalSyncBytes, doneSync, totalSync, "Fusión: descargando " + fe.Rel);
                                         }
                                     }
                                     if (P2P.Util.Sha256File(tmp) == fe2.Hash)
                                     {
                                         if (File.Exists(full)) File.Delete(full);
                                         File.Move(tmp, full);
+                                        bajadosBytes += fe2.Size;
                                     }
                                     else File.Delete(tmp);
                                 }
@@ -1411,7 +1437,8 @@ namespace P2P
 
             // Envía un archivo al servidor y devuelve true solo si el servidor
             // confirmó con OK (un FAIL o una desconexión cuentan como fallo).
-            bool EnviarArchivo(Conn c, FileEntry e, string local)
+            // onBytes (opcional): bytes enviados de este archivo, para el progreso.
+            bool EnviarArchivo(Conn c, FileEntry e, string local, Action<long> onBytes)
             {
                 string full = Path.Combine(local, e.Rel);
                 string padre = Path.GetDirectoryName(full);
@@ -1427,11 +1454,17 @@ namespace P2P
                         if (n <= 0) break;
                         c.WriteBytes(buf, n);
                         left -= n;
+                        if (onBytes != null) onBytes(e.Size - left);
                     }
                 }
                 c.Flush();
                 string resp = c.ReadLine();
                 return resp != null && resp.StartsWith("OK");
+            }
+
+            bool EnviarArchivo(Conn c, FileEntry e, string local)
+            {
+                return EnviarArchivo(c, e, local, null);
             }
 
             // ---------- PUBLICAR (manual) ----------
@@ -1452,6 +1485,9 @@ namespace P2P
                 }
 
                 int done = 0, fallados = 0;
+                long totalBytes = 0;
+                foreach (FileEntry e in pendientes) if (e.Hash != "DELETED") totalBytes += e.Size;
+                long sentBytes = 0;
                 using (Conn c = Connect())
                 {
                     int total = pendientes.Count;
@@ -1459,9 +1495,9 @@ namespace P2P
                     foreach (FileEntry e in pendientes)
                     {
                         i++;
-                        SetProgress(done, total, "Enviando (" + i + "/" + total + "): " + e.Rel);
                         D("Publicar (" + i + "/" + total + "): " + e.Rel);
                         bool ok = false;
+                        long fileBytes = 0;
                         try
                         {
                             if (e.Hash == "DELETED")
@@ -1471,15 +1507,24 @@ namespace P2P
                                 string rDel = c.ReadLine();
                                 ok = rDel != null && rDel.StartsWith("OK");
                             }
-                            else ok = EnviarArchivo(c, e, local);
-                            if (ok) { done++; ActualizarEstadoUnoLocal(local, e.Rel, e.Hash == "DELETED" ? null : e.Hash); D("Confirmado por el servidor: " + e.Rel); }
+                            else
+                            {
+                                // Progreso REAL por bytes (se actualiza por chunk)
+                                FileEntry ef = e;
+                                ok = EnviarArchivo(c, e, local, delegate(long b)
+                                {
+                                    SetProgressBytes(sentBytes + b, totalBytes, done, total, "Publicando " + ef.Rel);
+                                });
+                                if (ok) fileBytes = e.Size;
+                            }
+                            if (ok) { done++; sentBytes += fileBytes; ActualizarEstadoUnoLocal(local, e.Rel, e.Hash == "DELETED" ? null : e.Hash); D("Confirmado por el servidor: " + e.Rel); }
                             else { fallados++; D("El servidor NO confirmó: " + e.Rel); }
                         }
                         catch { fallados++; D("Error al enviar: " + e.Rel); }
-                        SetProgress(done + fallados, total, ok ? "Publicado " + e.Rel : "Falló " + e.Rel);
                     }
                     try { c.WriteLine("BYE"); } catch { }
                 }
+                SetProgressBytes(totalBytes, totalBytes, done, pendientes.Count, "Publicación completada");
                 P2P.Util.InvalidarManifestCache(local);
                 ActualizarPantallas(local);
                 string resumen = "Publicado: " + done + " archivo(s)" + (fallados > 0 ? " | Fallidos: " + fallados : "");
@@ -1558,6 +1603,7 @@ namespace P2P
                     try
                     {
                         int bajados = 0;
+                        long bajadosBytes = 0;
                         using (Conn c = Connect())
                         {
                             c.WriteLine("MANIFEST ");
@@ -1599,9 +1645,10 @@ namespace P2P
 
                             int doneSync = 0;
                             int totalSync = paraBajar.Count;
+                            long totalSyncBytes = 0;
+                            foreach (FileEntry fe in paraBajar) totalSyncBytes += fe.Size;
                             foreach (FileEntry fe in paraBajar)
                             {
-                                SetProgress(doneSync, totalSync, "Sincronizando " + fe.Rel);
                                 doneSync++;
                                 string full = Path.Combine(local, fe.Rel);
                                 string padre = Path.GetDirectoryName(full);
@@ -1636,6 +1683,8 @@ namespace P2P
                                             c.ReadExact(buf, chunk);
                                             fs.Write(buf, 0, chunk);
                                             left -= chunk;
+                                            // progreso real por chunk
+                                            SetProgressBytes(bajadosBytes + (fe2.Size - left), totalSyncBytes, doneSync, totalSync, "Descargando " + fe.Rel);
                                         }
                                     }
                                     if (P2P.Util.Sha256File(tmp) == fe2.Hash)
@@ -1643,6 +1692,7 @@ namespace P2P
                                         if (File.Exists(full)) File.Delete(full);
                                         File.Move(tmp, full);
                                         bajados++;
+                                        bajadosBytes += fe2.Size;
                                     }
                                     else File.Delete(tmp);
                                 }
@@ -1653,7 +1703,7 @@ namespace P2P
 
                         GuardarEstadoLocal(publicar: false, local: local);
                         ActualizarPantallas(local);
-                        SetStatus("Sincronizado: " + bajados + " archivo(s)");
+                        SetStatus("Sincronizado: " + bajados + " archivo(s)" + (bajadosBytes > 0 ? " (" + Mb(bajadosBytes) + ")" : ""));
                         Msg("Sincronizado: " + bajados + " archivo(s) traídos del servidor.", MessageBoxIcon.Information);
                     }
                     catch (Exception ex)
@@ -1995,6 +2045,9 @@ namespace P2P
                         btnPublicar.Enabled = !b;
                         btnSincronizar.Enabled = !b;
                         btnConectar.Enabled = !b;
+                        // Si una conexión pidió empezar el sondeo mientras había
+                        // una operación en curso, arrancarlo al terminar.
+                        if (!b && wantWatch && !watching) { wantWatch = false; try { StartWatch(); } catch { } }
                     });
                 }
                 catch { }
@@ -2009,7 +2062,8 @@ namespace P2P
                         if (total <= 0) total = 1;
                         if (done < 0) done = 0;
                         if (done > total) done = total;
-                        progress.Style = ProgressBarStyle.Blocks;
+                        progress.Visible = true;
+                        progress.Style = ProgressBarStyle.Continuous;
                         progress.Maximum = total;
                         progress.Value = done;
                         SetStatus(label + " (" + done + "/" + total + ")");
@@ -2017,6 +2071,42 @@ namespace P2P
                 }
                 catch { }
             }
+
+            // Progreso REAL por bytes: porcentaje + MB + archivos. Se llama desde
+            // los bucles de transferencia (por chunk) y se limita a ~5
+            // actualizaciones/segundo para no ahogar la UI.
+            long s_lastProgMs;
+            int s_lastProgPct = -1;
+
+            void SetProgressBytes(long doneBytes, long totalBytes, int doneFiles, int totalFiles, string label)
+            {
+                try
+                {
+                    int pct = totalBytes > 0 ? (int)(doneBytes * 100 / totalBytes)
+                            : (totalFiles > 0 ? doneFiles * 100 / totalFiles : 0);
+                    if (pct < 0) pct = 0;
+                    if (pct > 100) pct = 100;
+                    long now = DateTime.Now.Ticks / TimeSpan.TicksPerMillisecond;
+                    if (pct == s_lastProgPct && now - s_lastProgMs < 200) return;   // throttle
+                    s_lastProgPct = pct;
+                    s_lastProgMs = now;
+                    int pctLocal = pct, df = doneFiles, tf = totalFiles;
+                    long db = doneBytes, tb = totalBytes;
+                    Invoke((MethodInvoker)delegate
+                    {
+                        progress.Visible = true;
+                        progress.Style = ProgressBarStyle.Continuous;
+                        progress.Maximum = 1000;
+                        progress.Value = pctLocal * 10;
+                        string extra = tb > 0 ? (" — " + Mb(db) + " de " + Mb(tb)) : "";
+                        SetStatus(label + " — " + pctLocal + "%" + extra
+                            + (tf > 0 ? (" (" + df + "/" + tf + " archivos)") : ""));
+                    });
+                }
+                catch { }
+            }
+
+            static string Mb(long b) { return (b / 1048576.0).ToString("0.0") + " MB"; }
 
             static int s_syncActivo;
 

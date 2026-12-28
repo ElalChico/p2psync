@@ -803,6 +803,7 @@ namespace P2P
                                 string padre = Path.GetDirectoryName(dest);
                                 if (!string.IsNullOrEmpty(padre)) Directory.CreateDirectory(padre);
                                 tmp = dest + ".part-" + Guid.NewGuid().ToString("N");
+                                SetStatus("Recibiendo " + rel + " (" + Mb(e.Size) + ")...");
                                 using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
                                 {
                                     long left = e.Size;
@@ -812,6 +813,8 @@ namespace P2P
                                         c.ReadExact(buf, chunk);
                                         fs.Write(buf, 0, chunk);
                                         left -= chunk;
+                                        // progreso real por chunk
+                                        SetProgressBytes(e.Size - left, e.Size, "Recibiendo " + rel);
                                     }
                                 }
                                 if (P2P.Util.Sha256File(tmp) == e.Hash)
@@ -930,9 +933,13 @@ namespace P2P
                         lock (activeClientLock) { c.WriteLine("OK|NOPENDING"); }
                         return;
                     }
-                    lock (activeClientLock) { c.WriteLine("PUSH_START|" + pendientes.Count); }
                     int done = 0;
                     int totalPush = pendientes.Count;
+                    // Total de bytes a enviar (el cliente lo muestra en la barra)
+                    long totalBytes = 0;
+                    foreach (FileEntry e in pendientes) if (e.Hash != "DELETED") totalBytes += e.Size;
+                    long sentBytes = 0;
+                    lock (activeClientLock) { c.WriteLine("PUSH_START|" + totalPush + "|" + totalBytes); }
                     foreach (FileEntry e in pendientes)
                     {
                         if (e.Hash == "DELETED")
@@ -942,12 +949,16 @@ namespace P2P
                             Log("Enviado BORRADO al cliente: " + e.Rel);
                             continue;
                         }
-                        SetProgress(done, totalPush, "Enviando (" + (done + 1) + "/" + totalPush + "): " + e.Rel);
                         Log("Enviando al cliente (" + (done + 1) + "/" + totalPush + "): " + e.Rel);
-                        EnviarArchivoServidor(c, e, serverFolder);
+                        FileEntry ef = e;
+                        EnviarArchivoServidor(c, e, serverFolder, delegate(long b)
+                        {
+                            SetProgressBytes(sentBytes + b, totalBytes, "Enviando " + ef.Rel);
+                        });
                         done++;
-                        SetProgress(done, totalPush, "Enviado " + e.Rel);
+                        sentBytes += e.Size;
                     }
+                    SetProgressBytes(totalBytes, totalBytes, "Publicado al cliente");
                     lock (activeClientLock) { c.WriteLine("PUSH_END"); }
                     GuardarEstadoServidor(publicar: true, local: serverFolder);
                     ActualizarPantallas(serverFolder);
@@ -1025,7 +1036,7 @@ namespace P2P
                             {
                                 foreach (FileEntry e in pendientesServer)
                                 {
-                                    EnviarArchivoServidor(c, e, serverFolder);
+                                    EnviarArchivoServidor(c, e, serverFolder, null);
                                 }
                                 c.WriteLine("BYE");
                             }
@@ -1169,7 +1180,7 @@ namespace P2P
                 return c;
             }
 
-            void EnviarArchivoServidor(Conn c, FileEntry e, string serverFolder)
+            void EnviarArchivoServidor(Conn c, FileEntry e, string serverFolder, Action<long> onBytes)
             {
                 string full = Path.Combine(serverFolder, e.Rel);
                 string padre = Path.GetDirectoryName(full);
@@ -1185,6 +1196,7 @@ namespace P2P
                         if (n <= 0) break;
                         c.WriteBytes(buf, n);
                         left -= n;
+                        if (onBytes != null) onBytes(e.Size - left);
                     }
                 }
                 c.Flush();
@@ -1785,7 +1797,8 @@ namespace P2P
                         if (total <= 0) total = 1;
                         if (done < 0) done = 0;
                         if (done > total) done = total;
-                        progress.Style = ProgressBarStyle.Blocks;
+                        progress.Visible = true;
+                        progress.Style = ProgressBarStyle.Continuous;
                         progress.Maximum = total;
                         progress.Value = done;
                         SetStatus(label + " (" + done + "/" + total + ")");
@@ -1793,6 +1806,39 @@ namespace P2P
                 }
                 catch { }
             }
+
+            // Progreso REAL por bytes: porcentaje + MB. Limitado a ~5
+            // actualizaciones/segundo para no ahogar la UI.
+            long s_lastProgMs;
+            int s_lastProgPct = -1;
+
+            void SetProgressBytes(long doneBytes, long totalBytes, string label)
+            {
+                try
+                {
+                    int pct = totalBytes > 0 ? (int)(doneBytes * 100 / totalBytes) : 0;
+                    if (pct < 0) pct = 0;
+                    if (pct > 100) pct = 100;
+                    long now = DateTime.Now.Ticks / TimeSpan.TicksPerMillisecond;
+                    if (pct == s_lastProgPct && now - s_lastProgMs < 200) return;   // throttle
+                    s_lastProgPct = pct;
+                    s_lastProgMs = now;
+                    int pctLocal = pct;
+                    long db = doneBytes, tb = totalBytes;
+                    Invoke((MethodInvoker)delegate
+                    {
+                        progress.Visible = true;
+                        progress.Style = ProgressBarStyle.Continuous;
+                        progress.Maximum = 1000;
+                        progress.Value = pctLocal * 10;
+                        string extra = tb > 0 ? (" — " + Mb(db) + " de " + Mb(tb)) : "";
+                        SetStatus(label + " — " + pctLocal + "%" + extra);
+                    });
+                }
+                catch { }
+            }
+
+            static string Mb(long b) { return (b / 1048576.0).ToString("0.0") + " MB"; }
 
             void Log(string msg)
             {
