@@ -353,6 +353,45 @@ namespace P2P
                 catch { }
             }
 
+            class PendLinea { public string Texto; public Color Color; }
+
+            // Actualiza un cuadro de pendientes en UN solo Invoke, con máximo
+            // de líneas visibles. (Actualizar línea por línea con miles de
+            // entradas ahoga al hilo de la UI: cada AppendText sobre un
+            // RichTextBox creciente es O(n) y el resto de la app queda parada.)
+            const int s_maxPendLineas = 300;
+            void SetPendienteBox(RichTextBox box, List<PendLinea> lineas)
+            {
+                try
+                {
+                    if (!box.IsHandleCreated || lineas == null) return;
+                    int total = lineas.Count;
+                    List<PendLinea> muestra = total > s_maxPendLineas ? lineas.GetRange(0, s_maxPendLineas) : lineas;
+                    box.Invoke((MethodInvoker)delegate
+                    {
+                        box.Clear();
+                        foreach (PendLinea p in muestra)
+                        {
+                            box.SelectionStart = box.TextLength;
+                            box.SelectionLength = 0;
+                            box.SelectionColor = p.Color;
+                            box.AppendText(p.Texto + "\r\n");
+                        }
+                        if (total > muestra.Count)
+                        {
+                            box.SelectionStart = box.TextLength;
+                            box.SelectionLength = 0;
+                            box.SelectionColor = Color.FromArgb(150, 150, 150);
+                            box.AppendText("... y " + (total - muestra.Count).ToString() + " más. Usa el filtro de carpetas o las exclusiones para reducir la lista.\r\n");
+                        }
+                        box.SelectionColor = box.ForeColor;
+                        box.SelectionStart = 0;
+                        box.ScrollToCaret();
+                    });
+                }
+                catch { }
+            }
+
             void BuildUi()
             {
                 Text = "P2PSync · Servidor";
@@ -1170,11 +1209,26 @@ namespace P2P
                 }
                 foreach (var kv in estado)
                 {
+                    if (RutaIgnorada(kv.Key)) continue;   // rutas excluidas: ni se estatean
                     string full = Path.Combine(serverFolder, kv.Key);
                     if (!File.Exists(full))
                         resultado.Add(new FileEntry { Rel = kv.Key, Size = 0, Hash = "DELETED" });
                 }
                 return resultado;
+            }
+
+            // Verdadero si algún segmento de la ruta cae en las exclusiones
+            // (node_modules, .git, bin, obj...). Evita hacer File.Exists sobre
+            // miles de entradas irrelevantes del .p2pstate en cada análisis.
+            bool RutaIgnorada(string rel)
+            {
+                if (string.IsNullOrEmpty(rel)) return false;
+                foreach (string seg in rel.Split('\\', '/'))
+                {
+                    if (seg == "") continue;
+                    if (P2P.Util.Ignore.IsIgnoredDir(seg) || P2P.Util.Ignore.IsIgnoredFile(seg)) return true;
+                }
+                return false;
             }
 
             Dictionary<string, string> CargarEstadoServidor(string local)
@@ -1402,37 +1456,36 @@ namespace P2P
                 catch { }
             }
 
+            int s_analizando;
+
             // Analiza la carpeta del servidor en segundo plano y actualiza la
             // lista de pendientes. Con la caché de metadatos el re-análisis es
             // rápido: solo se lee (hash) lo que cambió de tamaño o fecha.
+            // Guarda Interlocked: el refresco de 15 s no apila análisis.
             void AnalizarCarpeta()
             {
                 string serverFolder = txtFolder.Text.Trim();
                 if (string.IsNullOrEmpty(serverFolder) || !Directory.Exists(serverFolder)) return;
                 if (busy) return;   // hay una operación en curso; al terminar se refresca
+                if (System.Threading.Interlocked.CompareExchange(ref s_analizando, 1, 0) != 0) return;   // ya hay un análisis en curso
                 Thread t = new Thread(delegate()
                 {
                     try
                     {
                         var pend = CalcularPendientesServer(serverFolder);
-                        try
-                        {
-                            Invoke((MethodInvoker)delegate
+                        List<PendLinea> lineas = new List<PendLinea>();
+                        if (pend == null || pend.Count == 0)
+                            lineas.Add(new PendLinea { Texto = "Sin cambios pendientes: la carpeta está al día.", Color = Color.FromArgb(120, 170, 120) });
+                        else
+                            foreach (var e in pend)
                             {
-                                LimpiarPendiente(txtPendienteServer);
-                                if (pend == null || pend.Count == 0)
-                                    AppendPendiente(txtPendienteServer, "Sin cambios pendientes: la carpeta está al día.", Color.FromArgb(120, 170, 120));
-                                else
-                                    foreach (var e in pend)
-                                    {
-                                        string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
-                                        AppendPendiente(txtPendienteServer, colorTxt + e.Rel, Color.FromArgb(60, 160, 60));
-                                    }
-                            });
-                        }
-                        catch { }
+                                string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
+                                lineas.Add(new PendLinea { Texto = colorTxt + e.Rel, Color = Color.FromArgb(60, 160, 60) });
+                            }
+                        SetPendienteBox(txtPendienteServer, lineas);
                     }
                     catch { }
+                    finally { System.Threading.Interlocked.Exchange(ref s_analizando, 0); }
                 });
                 t.IsBackground = true;
                 t.Start();
@@ -1591,17 +1644,25 @@ namespace P2P
                         string ipCli = "";
                         lock (activeClientLock) { pendCli = activeClientPending; ipCli = activeClientIp; }
 
-                        LimpiarPendiente(txtPendienteServer);
-                        LimpiarPendiente(txtPendienteCliente);
-                        foreach (var e in pendServ)
-                        {
-                            string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
-                            AppendPendiente(txtPendienteServer, colorTxt + e.Rel, Color.FromArgb(60, 160, 60));
-                        }
-                        if (pendCli >= 0)
-                            AppendPendiente(txtPendienteCliente, "Pendientes reportadas por el cliente" + (ipCli != "" ? " (" + ipCli + ")" : "") + ": " + pendCli, Color.FromArgb(255, 220, 120));
+                        // La lista se arma en el hilo de fondo y se vuelca a la
+                        // UI en un solo Invoke (con tope de líneas).
+                        List<PendLinea> lineas = new List<PendLinea>();
+                        if (pendServ == null || pendServ.Count == 0)
+                            lineas.Add(new PendLinea { Texto = "Sin cambios pendientes: la carpeta está al día.", Color = Color.FromArgb(120, 170, 120) });
                         else
-                            AppendPendiente(txtPendienteCliente, "Cliente no conectado: sin reporte de pendientes.", Color.FromArgb(150, 150, 150));
+                            foreach (var e in pendServ)
+                            {
+                                string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
+                                lineas.Add(new PendLinea { Texto = colorTxt + e.Rel, Color = Color.FromArgb(60, 160, 60) });
+                            }
+                        List<PendLinea> lineasCli = new List<PendLinea>();
+                        if (pendCli >= 0)
+                            lineasCli.Add(new PendLinea { Texto = "Pendientes reportadas por el cliente" + (ipCli != "" ? " (" + ipCli + ")" : "") + ": " + pendCli, Color = Color.FromArgb(255, 220, 120) });
+                        else
+                            lineasCli.Add(new PendLinea { Texto = "Cliente no conectado: sin reporte de pendientes.", Color = Color.FromArgb(150, 150, 150) });
+
+                        SetPendienteBox(txtPendienteServer, lineas);
+                        SetPendienteBox(txtPendienteCliente, lineasCli);
                     }
                     catch { }
                     finally { System.Threading.Interlocked.Exchange(ref s_actualizarEnCurso, 0); }
