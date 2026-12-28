@@ -284,16 +284,77 @@ namespace P2P
             static List<string> _patterns = new List<string>();
             static string _loadedRoot = "";
 
+            // Patrones por defecto: carpetas y archivos típicos que nunca se
+            // sincronizan (se pueden editar en Configuración → Exclusiones;
+            // el archivo vive en %APPDATA%\P2PSync\exclude.txt).
+            public static readonly string[] DefaultPatterns = new string[]
+            {
+                // --- carpetas ---
+                "node_modules", ".git", ".svn", ".hg",
+                "bin", "obj", ".vs", ".idea",
+                "__pycache__", ".venv", "venv",
+                ".next", ".nuxt", "coverage", ".cache",
+                // --- archivos ---
+                "Thumbs.db", "desktop.ini", ".DS_Store",
+                "*.tmp", "*.temp", "*.bak", "*.old",
+                "~*"
+            };
+
+            public static string ExcludeFilePath()
+            {
+                string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "P2PSync");
+                try { Directory.CreateDirectory(appData); } catch { }
+                return Path.Combine(appData, "exclude.txt");
+            }
+
+            // Crea exclude.txt con las patrones por defecto (lo usa la ventana
+            // de Configuración para que el usuario edite partiendo de una base).
+            public static void EnsureExcludeFile()
+            {
+                try
+                {
+                    string p = ExcludeFilePath();
+                    if (File.Exists(p)) return;
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("# Exclusiones de P2PSync (una por línea).");
+                    sb.AppendLine("# Nombres de carpeta: node_modules   Archivos: *.tmp");
+                    sb.AppendLine("# Comenzando con # o // se ignora la línea.");
+                    foreach (string d in DefaultPatterns) sb.AppendLine(d);
+                    File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
+                }
+                catch { }
+            }
+
+            // Fuerza a releer las exclusiones en el próximo Load (tras editarlas).
+            public static void Reload() { _loadedRoot = ""; }
+
             public static void Load(string root)
             {
                 try
                 {
-                    if (_loadedRoot == root) return;   // ya cargado para esta raíz
+                    if (_loadedRoot == (root ?? "")) return;   // ya cargado para esta raíz
                     _patterns.Clear();
                     _loadedRoot = root ?? "";
-                    // Busca .stignore en la raíz y, si no está, en las carpeta
-                    // padre: así al sincronizar un proyecto concreto también se
-                    // aplican las reglas de la carpeta compartida.
+                    // 1) Exclusiones del usuario (%APPDATA%\P2PSync\exclude.txt).
+                    //    Si el archivo existe, reemplaza a los patrones por
+                    //    defecto (así el usuario puede quitar cualquiera).
+                    string ex = ExcludeFilePath();
+                    if (File.Exists(ex))
+                    {
+                        foreach (string raw in File.ReadAllLines(ex))
+                        {
+                            string line = raw.Trim();
+                            if (line == "" || line.StartsWith("//") || line.StartsWith("#")) continue;
+                            _patterns.Add(line);
+                        }
+                    }
+                    else
+                    {
+                        _patterns.AddRange(DefaultPatterns);
+                    }
+                    // 2) .stignore de la raíz (y de la carpeta padre): se SUMA a
+                    //    lo anterior. Así al sincronizar un proyecto concreto
+                    //    también se aplican las reglas de la carpeta compartida.
                     string dir = _loadedRoot;
                     string path = "";
                     while (!string.IsNullOrEmpty(dir))
@@ -309,7 +370,7 @@ namespace P2P
                     {
                         string line = raw.Trim();
                         if (line == "" || line.StartsWith("//") || line.StartsWith("#")) continue;
-                        _patterns.Add(line);
+                        if (!_patterns.Contains(line)) _patterns.Add(line);
                     }
                 }
                 catch { }
@@ -364,13 +425,107 @@ namespace P2P
         public static List<string> Skipped = new List<string>();
 
 
+        // ------------------------------------------------------------------
+        // Caché de metadatos por archivo: si el tamaño y la fecha de un
+        // archivo no cambiaron, se reutiliza el SHA-256 calculado antes sin
+        // volver a leer el archivo. Convierte el análisis de carpetas
+        // grandes en minutos a segundos. Vive en %APPDATA%\P2PSync\meta.
+        // ------------------------------------------------------------------
+        public class MetaEntry { public long Size; public long Ticks; public string Hash; }
+
+        public static class MetaCache
+        {
+            static string MetaDir()
+            {
+                string dir = Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "P2PSync"), "meta");
+                try { Directory.CreateDirectory(dir); } catch { }
+                return dir;
+            }
+
+            static string MetaPath(string root)
+            {
+                string norm = (root ?? "").TrimEnd('\\', '/').ToLower();
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(norm));
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < 8; i++) sb.Append(h[i].ToString("x2"));
+                    return Path.Combine(MetaDir(), sb.ToString() + ".txt");
+                }
+            }
+
+            public static Dictionary<string, MetaEntry> Load(string root)
+            {
+                Dictionary<string, MetaEntry> map = new Dictionary<string, MetaEntry>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    string p = MetaPath(root);
+                    if (!File.Exists(p)) return map;
+                    foreach (string line in File.ReadAllLines(p))
+                    {
+                        // formato: rel|size|ticks|hash
+                        int p1 = line.IndexOf('|'); if (p1 <= 0) continue;
+                        int p2 = line.IndexOf('|', p1 + 1); if (p2 <= 0) continue;
+                        int p3 = line.IndexOf('|', p2 + 1); if (p3 <= 0) continue;
+                        long s, t;
+                        if (!long.TryParse(line.Substring(p1 + 1, p2 - p1 - 1), out s)) continue;
+                        if (!long.TryParse(line.Substring(p2 + 1, p3 - p2 - 1), out t)) continue;
+                        map[line.Substring(0, p1)] = new MetaEntry { Size = s, Ticks = t, Hash = line.Substring(p3 + 1) };
+                    }
+                }
+                catch { }
+                return map;
+            }
+
+            public static void Save(string root, Dictionary<string, MetaEntry> map)
+            {
+                try
+                {
+                    string p = MetaPath(root);
+                    StringBuilder sb = new StringBuilder();
+                    List<string> keys = new List<string>(map.Keys);
+                    keys.Sort(StringComparer.OrdinalIgnoreCase);
+                    foreach (string k in keys)
+                    {
+                        MetaEntry e = map[k];
+                        sb.AppendLine(k + "|" + e.Size + "|" + e.Ticks + "|" + e.Hash);
+                    }
+                    string tmp = p + ".tmp";
+                    File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                    if (File.Exists(p)) File.Delete(p);
+                    File.Move(tmp, p);
+                }
+                catch { }
+            }
+
+            // Devuelve el hashKnown si el archivo no cambió (mismo tamaño y fecha)
+            public static string TryHash(Dictionary<string, MetaEntry> map, string rel, long size, long ticks)
+            {
+                MetaEntry e;
+                if (map != null && map.TryGetValue(rel, out e) && e.Size == size && e.Ticks == ticks)
+                    return e.Hash;
+                return null;
+            }
+
+            public static void Set(Dictionary<string, MetaEntry> map, string rel, long size, long ticks, string hash)
+            {
+                if (map == null) return;
+                map[rel] = new MetaEntry { Size = size, Ticks = ticks, Hash = hash };
+            }
+        }
+
         public static List<FileEntry> BuildManifest(string root)
         {
             List<FileEntry> list = new List<FileEntry>();
             Skipped.Clear();
             if (!Directory.Exists(root)) return list;
-            Ignore.Load(root);   // lee .stignore de la raíz (node_modules, *.log, ...)
-            Walk(root, root, list);
+            Ignore.Load(root);   // exclusiones + .stignore (node_modules, *.log, ...)
+            Dictionary<string, MetaEntry> meta = MetaCache.Load(root);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Walk(root, root, list, meta, seen);
+            // poda: fuera del caché lo que ya no existe
+            foreach (string k in new List<string>(meta.Keys)) if (!seen.Contains(k)) meta.Remove(k);
+            MetaCache.Save(root, meta);
             list.Sort(delegate(FileEntry a, FileEntry b) { return string.CompareOrdinal(a.Rel, b.Rel); });
             return list;
         }
@@ -410,11 +565,15 @@ namespace P2P
         {
             Skipped.Clear();
             if (!Directory.Exists(root)) return;
-            Ignore.Load(root);   // lee .stignore de la raíz (node_modules, *.log, ...)
-            WalkStreamRec(root, root, onEntry);
+            Ignore.Load(root);   // exclusiones + .stignore (node_modules, *.log, ...)
+            Dictionary<string, MetaEntry> meta = MetaCache.Load(root);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            WalkStreamRec(root, root, onEntry, meta, seen);
+            foreach (string k in new List<string>(meta.Keys)) if (!seen.Contains(k)) meta.Remove(k);
+            MetaCache.Save(root, meta);
         }
 
-        static void WalkStreamRec(string root, string dir, Action<FileEntry> cb)
+        static void WalkStreamRec(string root, string dir, Action<FileEntry> cb, Dictionary<string, MetaEntry> meta, HashSet<string> seen)
         {
             string[] files = null;
             try { files = Directory.GetFiles(dir); }
@@ -426,14 +585,18 @@ namespace P2P
                 {
                     string rel = f.Substring(root.Length).TrimStart('\\', '/');
                     if (IsInternal(rel)) continue;
-                    if (Ignore.IsIgnoredFile(Path.GetFileName(f))) continue;   // .stignore
+                    if (Ignore.IsIgnoredFile(Path.GetFileName(f))) continue;   // exclusiones
                     try
                     {
                         FileInfo fi = new FileInfo(f);
+                        seen.Add(rel);
+                        string cached = MetaCache.TryHash(meta, rel, fi.Length, fi.LastWriteTimeUtc.Ticks);
+                        string hash = cached != null ? cached : Sha256File(f);
+                        MetaCache.Set(meta, rel, fi.Length, fi.LastWriteTimeUtc.Ticks, hash);
                         FileEntry e = new FileEntry();
                         e.Rel = rel;
                         e.Size = fi.Length;
-                        e.Hash = Sha256File(f);
+                        e.Hash = hash;
                         cb(e);
                     }
                     catch (DirectoryNotFoundException) { }
@@ -445,11 +608,11 @@ namespace P2P
             try { dirs = Directory.GetDirectories(dir); } catch { }
             if (dirs != null) foreach (string d in dirs)
             {
-                if (Ignore.IsIgnoredDir(Path.GetFileName(d))) continue;   // .stignore: no entrar (node_modules, .venv, ...)
-                WalkStreamRec(root, d, cb);
+                if (Ignore.IsIgnoredDir(Path.GetFileName(d))) continue;   // exclusiones: no entrar
+                WalkStreamRec(root, d, cb, meta, seen);
             }
         }
-        static void Walk(string root, string dir, List<FileEntry> list)
+        static void Walk(string root, string dir, List<FileEntry> list, Dictionary<string, MetaEntry> meta, HashSet<string> seen)
         {
             string[] files = null;
             try { files = Directory.GetFiles(dir); }
@@ -461,14 +624,18 @@ namespace P2P
                 {
                     string rel = f.Substring(root.Length).TrimStart('\\', '/');
                     if (IsInternal(rel)) continue;
-                    if (Ignore.IsIgnoredFile(Path.GetFileName(f))) continue;   // .stignore
+                    if (Ignore.IsIgnoredFile(Path.GetFileName(f))) continue;   // exclusiones
                     try
                     {
                         FileInfo fi = new FileInfo(f);
+                        seen.Add(rel);
+                        string cached = MetaCache.TryHash(meta, rel, fi.Length, fi.LastWriteTimeUtc.Ticks);
+                        string hash = cached != null ? cached : Sha256File(f);
+                        MetaCache.Set(meta, rel, fi.Length, fi.LastWriteTimeUtc.Ticks, hash);
                         FileEntry e = new FileEntry();
                         e.Rel = rel;
                         e.Size = fi.Length;
-                        e.Hash = Sha256File(f);
+                        e.Hash = hash;
                         list.Add(e);
                     }
                     catch (DirectoryNotFoundException) { }
@@ -481,8 +648,8 @@ namespace P2P
             catch { }
             if (dirs != null) foreach (string d in dirs)
             {
-                if (Ignore.IsIgnoredDir(Path.GetFileName(d))) continue;   // .stignore: no entrar (node_modules, .venv, ...)
-                Walk(root, d, list);
+                if (Ignore.IsIgnoredDir(Path.GetFileName(d))) continue;   // exclusiones: no entrar
+                Walk(root, d, list, meta, seen);
             }
         }
 

@@ -40,6 +40,19 @@ namespace P2P
             catch { mutex = new System.Threading.Mutex(true, "P2PSyncClienteUnico", out nuevaInstancia); }
             if (!nuevaInstancia) return 0;
 
+            // El servidor y el cliente NO deben correr a la vez en la misma PC:
+            // compiten por la misma carpeta y el estado (.p2pstate), lo que
+            // genera pendientes fantasma y confusiones.
+            try
+            {
+                if (System.Diagnostics.Process.GetProcessesByName("server").Length > 0)
+                {
+                    MessageBox.Show("P2PSync: el servidor (server.exe) está abierto en esta PC.\r\n\r\nCerrarlo antes de abrir el cliente.\r\nTener ambos en la misma máquina provoca conflictos.", "P2PSync", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return 2;
+                }
+            }
+            catch { }
+
             try
             {
                 Application.EnableVisualStyles();
@@ -136,7 +149,8 @@ namespace P2P
             string CfgPath;
             TextBox txtIp, txtCode, txtFolder;
             CheckBox chkAutoStart;
-            Button btnConectar, btnPublicar, btnSincronizar, btnModoAuto, btnMontar, btnRepair, btnPause, btnDisconnect, btnDetect, btnWatch, btnConsultar, btnFiltro;
+            Button btnConectar, btnPublicar, btnSincronizar, btnModoAuto, btnMontar, btnRepair, btnPause, btnDisconnect, btnDetect, btnWatch, btnConsultar, btnFiltro, btnConfig;
+            System.Windows.Forms.Timer s_folderDebounce, s_refreshTimer;
             RichTextBox txtPendienteLocal, txtPendienteServer, log;
             ProgressBar progress;
             Label lblStatus, lblLuzConn, lblLuzSync, lblLuzPend;
@@ -177,6 +191,15 @@ namespace P2P
                     modoAuto = false;
                     btnModoAuto.Text = "Modo Auto: OFF";
                     btnModoAuto.BackColor = Color.FromArgb(120, 60, 60);
+
+                    // Análisis inicial de la carpeta + refresco de pendientes
+                    // cada 15 s (con caché de metadatos el re-análisis es rápido).
+                    P2P.Util.Ignore.EnsureExcludeFile();
+                    AnalizarCarpeta();
+                    s_refreshTimer = new System.Windows.Forms.Timer();
+                    s_refreshTimer.Interval = 15000;
+                    s_refreshTimer.Tick += delegate { AnalizarCarpeta(); };
+                    s_refreshTimer.Start();
                 };
             }
 
@@ -365,7 +388,9 @@ namespace P2P
                 Controls.Add(MakeLabel("Carpeta local:", 15, 79, 75));
                 txtFolder = MakeText(Cfg.LocalFolder, 90, 77, 300);
                 Controls.Add(txtFolder);
-                AgregarTip(txtFolder, "Carpeta local que se sincroniza");
+                AgregarTip(txtFolder, "Carpeta local que se sincroniza. Al cambiarla se analiza al instante y se listan los pendientes.");
+                // Al escribir/cambiar la carpeta: análisis diferido (1.5 s) sin congelar la UI
+                txtFolder.TextChanged += delegate { ProgramarAnalisisCarpeta(); };
 
                 Button btnExaminar = MakeButton("Examinar...", 395, 77, 100, Color.FromArgb(80, 80, 80));
                 btnExaminar.Click += delegate
@@ -379,10 +404,17 @@ namespace P2P
                     }
                 };
                 Controls.Add(btnExaminar);
+                AgregarTip(btnExaminar, "Elegir la carpeta local con el selector de Windows.");
+
+                btnConfig = MakeButton("⚙ Configuración", 505, 77, 140, Color.FromArgb(70, 80, 110));
+                btnConfig.Click += delegate { AbrirConfiguracion(); };
+                Controls.Add(btnConfig);
+                AgregarTip(btnConfig, "Abrir la ventana de configuración: carpeta, IP, puerto, clave y exclusiones (node_modules, .git, bin, obj, etc.).");
 
                 btnDetect = MakeButton("Detectar proyectos", 795, 77, 100, Color.FromArgb(80, 80, 80));
                 btnDetect.Click += delegate { DetectProjects(true); };
                 Controls.Add(btnDetect);
+                AgregarTip(btnDetect, "Buscar carpetas con proyecto en el disco y conectarlas.");
 
                 // ---- Acciones principales ----
                 btnPublicar = MakeButton("Publicar → Server", 15, 114, 150, Color.FromArgb(60, 160, 60));
@@ -408,10 +440,12 @@ namespace P2P
                     SetStatus(pausado ? "PAUSADO" : "Reanudado");
                 };
                 Controls.Add(btnPause);
+                AgregarTip(btnPause, "Pausar temporalmente el modo automático sin cerrar la conexión.");
 
                 btnDisconnect = MakeButton("Desconectar", 595, 114, 100, Color.FromArgb(160, 60, 60));
                 btnDisconnect.Click += delegate { Desconectar(); };
                 Controls.Add(btnDisconnect);
+                AgregarTip(btnDisconnect, "Detener el modo automático y dejar de consultar al servidor.");
 
                 btnWatch = MakeButton("Detener automático", 705, 114, 120, Color.FromArgb(160, 100, 40));
                 btnWatch.Click += delegate
@@ -756,6 +790,165 @@ namespace P2P
                 });
                 t.IsBackground = true;
                 t.Start();
+            }
+
+            // ---------- Análisis de la carpeta en tiempo real ----------
+            // Al cambiar la carpeta se programa un análisis diferido (1.5 s)
+            // para no recalcular con cada tecla.
+            void ProgramarAnalisisCarpeta()
+            {
+                try
+                {
+                    if (s_folderDebounce == null)
+                    {
+                        s_folderDebounce = new System.Windows.Forms.Timer();
+                        s_folderDebounce.Interval = 1500;
+                        s_folderDebounce.Tick += delegate
+                        {
+                            s_folderDebounce.Stop();
+                            AnalizarCarpeta();
+                        };
+                    }
+                    s_folderDebounce.Stop();
+                    s_folderDebounce.Start();
+                }
+                catch { }
+            }
+
+            // Analiza la carpeta local en segundo plano y actualiza la lista de
+            // pendientes. Con la caché de metadatos el re-análisis es rápido:
+            // solo se lee (hash) lo que cambió de tamaño o fecha.
+            void AnalizarCarpeta()
+            {
+                string local = txtFolder.Text.Trim();
+                if (string.IsNullOrEmpty(local) || !Directory.Exists(local)) return;
+                if (busy) return;   // hay una operación en curso; al terminar se refresca
+                Thread t = new Thread(delegate()
+                {
+                    try
+                    {
+                        var pend = CalcularPendientesLocal(local);
+                        try
+                        {
+                            Invoke((MethodInvoker)delegate
+                            {
+                                LimpiarPendiente(txtPendienteLocal);
+                                if (pend.Count == 0)
+                                    AppendPendiente(txtPendienteLocal, "Sin cambios pendientes: la carpeta está al día.", Color.FromArgb(120, 170, 120));
+                                foreach (var e in pend)
+                                {
+                                    string colorTxt = e.Hash == "DELETED" ? "BORRADO: " : "MODIFICADO: ";
+                                    AppendPendiente(txtPendienteLocal, colorTxt + e.Rel, Color.FromArgb(255, 200, 120));
+                                }
+                            });
+                        }
+                        catch { }
+                    }
+                    catch { }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            // ---------- Configuración ----------
+            void AbrirConfiguracion()
+            {
+                try
+                {
+                    using (Form dlg = new Form())
+                    {
+                        dlg.Text = "P2PSync · Configuración (cliente)";
+                        dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                        dlg.StartPosition = FormStartPosition.CenterParent;
+                        dlg.BackColor = Color.FromArgb(18, 22, 30);
+                        dlg.ForeColor = Color.White;
+                        dlg.Font = new Font("Segoe UI", 9f);
+                        dlg.ClientSize = new Size(560, 505);
+                        dlg.MaximizeBox = false;
+                        dlg.MinimizeBox = false;
+
+                        int y = 15;
+                        Label mkL(string t) { Label l = new Label(); l.Text = t; l.SetBounds(15, y + 3, 130, 20); l.ForeColor = Color.FromArgb(170, 180, 195); return l; }
+                        TextBox mkT(string v, int w) { TextBox t = new TextBox(); t.Text = v; t.SetBounds(150, y, w, 24); t.BackColor = Color.FromArgb(30, 35, 45); t.ForeColor = Color.White; t.BorderStyle = BorderStyle.FixedSingle; return t; }
+
+                        dlg.Controls.Add(mkL("Carpeta local:"));
+                        TextBox tFolder = mkT(Cfg.LocalFolder, 390); dlg.Controls.Add(tFolder); y += 34;
+                        dlg.Controls.Add(mkL("IP servidor:"));
+                        TextBox tIp = mkT(Cfg.ServerIp, 180); dlg.Controls.Add(tIp); y += 34;
+                        dlg.Controls.Add(mkL("Puerto:"));
+                        TextBox tPort = mkT(Cfg.Port.ToString(), 80); dlg.Controls.Add(tPort); y += 34;
+                        dlg.Controls.Add(mkL("Clave:"));
+                        TextBox tCode = mkT(Cfg.Code, 180); dlg.Controls.Add(tCode); y += 34;
+
+                        Label lEx = new Label();
+                        lEx.Text = "Exclusiones (una por línea; # comenta). Se aplican al analizar y sincronizar:";
+                        lEx.SetBounds(15, y, 530, 20); lEx.ForeColor = Color.FromArgb(170, 180, 195); dlg.Controls.Add(lEx); y += 24;
+                        TextBox tEx = new TextBox();
+                        tEx.Multiline = true;
+                        tEx.ScrollBars = ScrollBars.Vertical;
+                        tEx.Font = new Font("Consolas", 8.5f);
+                        tEx.BackColor = Color.FromArgb(10, 12, 16);
+                        tEx.ForeColor = Color.FromArgb(200, 210, 220);
+                        tEx.SetBounds(15, y, 530, 260);
+                        try
+                        {
+                            P2P.Util.Ignore.EnsureExcludeFile();
+                            tEx.Text = File.ReadAllText(P2P.Util.Ignore.ExcludeFilePath());
+                        }
+                        catch { tEx.Text = string.Join("\r\n", P2P.Util.Ignore.DefaultPatterns); }
+                        dlg.Controls.Add(tEx); y += 266;
+
+                        Button btnDef = MakeButton("Restaurar predeterminadas", 15, y, 180, Color.FromArgb(90, 90, 120));
+                        btnDef.Click += delegate { tEx.Text = string.Join("\r\n", P2P.Util.Ignore.DefaultPatterns); };
+                        dlg.Controls.Add(btnDef);
+
+                        Button btnGuardar = new Button();
+                        btnGuardar.Text = "Guardar";
+                        btnGuardar.SetBounds(340, y, 95, 28);
+                        btnGuardar.FlatStyle = FlatStyle.Flat;
+                        btnGuardar.BackColor = Color.FromArgb(60, 160, 60);
+                        btnGuardar.ForeColor = Color.White;
+                        btnGuardar.Click += delegate
+                        {
+                            try
+                            {
+                                Cfg.LocalFolder = tFolder.Text.Trim();
+                                Cfg.ServerIp = tIp.Text.Trim();
+                                Cfg.Code = tCode.Text.Trim();
+                                int p;
+                                if (int.TryParse(tPort.Text.Trim(), out p) && p > 0) Cfg.Port = p;
+                                File.WriteAllText(P2P.Util.Ignore.ExcludeFilePath(), tEx.Text, new UTF8Encoding(false));
+                                P2P.Util.Ignore.Reload();
+                                P2P.Util.InvalidarManifestCache(Cfg.LocalFolder);
+                                // Reflejar en la ventana principal (txtFolder.Text
+                                // dispara el re-análisis de la carpeta)
+                                txtIp.Text = Cfg.ServerIp;
+                                txtCode.Text = Cfg.Code;
+                                txtFolder.Text = Cfg.LocalFolder;
+                                SaveConfig();
+                                AnalizarCarpeta();   // por si solo cambiaron las exclusiones
+                                SetStatus("Configuración guardada. Exclusiones aplicadas.");
+                                D("Configuración: carpeta=" + Cfg.LocalFolder + " ip=" + Cfg.ServerIp + " puerto=" + Cfg.Port);
+                                dlg.DialogResult = DialogResult.OK;
+                                dlg.Close();
+                            }
+                            catch (Exception ex) { Msg("Error al guardar: " + ex.Message, MessageBoxIcon.Error); }
+                        };
+                        dlg.Controls.Add(btnGuardar);
+
+                        Button btnCancelar = new Button();
+                        btnCancelar.Text = "Cancelar";
+                        btnCancelar.SetBounds(445, y, 100, 28);
+                        btnCancelar.FlatStyle = FlatStyle.Flat;
+                        btnCancelar.BackColor = Color.FromArgb(80, 80, 90);
+                        btnCancelar.ForeColor = Color.White;
+                        btnCancelar.Click += delegate { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); };
+                        dlg.Controls.Add(btnCancelar);
+
+                        dlg.ShowDialog(this);
+                    }
+                }
+                catch (Exception ex) { Msg("Error al abrir configuración: " + ex.Message, MessageBoxIcon.Error); }
             }
 
             void AbrirDialogoFiltro()
