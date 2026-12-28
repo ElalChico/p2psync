@@ -538,6 +538,21 @@ namespace P2P
         static Dictionary<string, ManifestCacheEnt> s_manCache = new Dictionary<string, ManifestCacheEnt>(StringComparer.OrdinalIgnoreCase);
         static object s_manCacheLock = new object();
 
+        // Un solo análisis a la vez por carpeta: sin esto, si un análisis tarda
+        // más que el TTL, el temporizador lanza otro encima y se acumulan
+        // (el disco se satura y ningún análisis termina nunca).
+        static Dictionary<string, object> s_rootLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        static object s_rootLocksGate = new object();
+        static object GetRootLock(string root)
+        {
+            lock (s_rootLocksGate)
+            {
+                object o;
+                if (!s_rootLocks.TryGetValue(root, out o)) { o = new object(); s_rootLocks[root] = o; }
+                return o;
+            }
+        }
+
         public static List<FileEntry> BuildManifestCached(string root, int ttlSeg)
         {
             if (string.IsNullOrEmpty(root)) return new List<FileEntry>();
@@ -547,10 +562,20 @@ namespace P2P
                 if (s_manCache.TryGetValue(root, out hit) && (DateTime.Now - hit.When).TotalSeconds < ttlSeg)
                     return new List<FileEntry>(hit.Entries);
             }
-            List<FileEntry> fresh = BuildManifest(root);
-            lock (s_manCacheLock)
-                s_manCache[root] = new ManifestCacheEnt { Entries = fresh, When = DateTime.Now };
-            return new List<FileEntry>(fresh);
+            lock (GetRootLock(root))
+            {
+                // otro hilo pudo completar el análisis mientras esperaba
+                lock (s_manCacheLock)
+                {
+                    ManifestCacheEnt hit;
+                    if (s_manCache.TryGetValue(root, out hit) && (DateTime.Now - hit.When).TotalSeconds < ttlSeg)
+                        return new List<FileEntry>(hit.Entries);
+                }
+                List<FileEntry> fresh = BuildManifest(root);
+                lock (s_manCacheLock)
+                    s_manCache[root] = new ManifestCacheEnt { Entries = fresh, When = DateTime.Now };
+                return new List<FileEntry>(fresh);
+            }
         }
 
         public static void InvalidarManifestCache(string root)
@@ -563,14 +588,17 @@ namespace P2P
         // (manifiesto en streaming: no corta la conexion en carpetas enormes)
         public static void WalkStream(string root, Action<FileEntry> onEntry)
         {
-            Skipped.Clear();
             if (!Directory.Exists(root)) return;
-            Ignore.Load(root);   // exclusiones + .stignore (node_modules, *.log, ...)
-            Dictionary<string, MetaEntry> meta = MetaCache.Load(root);
-            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            WalkStreamRec(root, root, onEntry, meta, seen);
-            foreach (string k in new List<string>(meta.Keys)) if (!seen.Contains(k)) meta.Remove(k);
-            MetaCache.Save(root, meta);
+            lock (GetRootLock(root))   // un solo análisis a la vez por carpeta
+            {
+                Skipped.Clear();
+                Ignore.Load(root);   // exclusiones + .stignore (node_modules, *.log, ...)
+                Dictionary<string, MetaEntry> meta = MetaCache.Load(root);
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                WalkStreamRec(root, root, onEntry, meta, seen);
+                foreach (string k in new List<string>(meta.Keys)) if (!seen.Contains(k)) meta.Remove(k);
+                MetaCache.Save(root, meta);
+            }
         }
 
         static void WalkStreamRec(string root, string dir, Action<FileEntry> cb, Dictionary<string, MetaEntry> meta, HashSet<string> seen)
